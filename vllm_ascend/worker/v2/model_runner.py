@@ -35,6 +35,7 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.sawtooth_prepare import get_cpu_input_plan
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -53,6 +54,7 @@ from vllm.v1.worker.gpu.model_runner import (
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
+from vllm_ascend import envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -124,6 +126,7 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
+from vllm_ascend.worker.v2.sawtooth_prepare import copy_packed_inputs
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
@@ -964,7 +967,17 @@ class NPUModelRunner(GPUModelRunner):
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        packed_inputs = (
+            getattr(self, "_sawtooth_active", False)
+            and ascend_envs.VLLM_ASCEND_SAWTOOTH_PACKED_INPUTS
+            and self.speculative_config is None
+            and not scheduler_output.scheduled_spec_decode_tokens
+            and self.adaptive_verification is None
+        )
+        idx_mapping = (
+            None if packed_inputs
+            else async_copy_to_gpu(idx_mapping_np, device=self.device)
+        )
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -993,9 +1006,15 @@ class NPUModelRunner(GPUModelRunner):
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
+            cu_num_logits = (
+                None if packed_inputs
+                else torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
+            )
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
+            expanded_local_pos = (
+                None if packed_inputs
+                else torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
+            )
         else:
             num_draft_tokens_per_req = np.fromiter(
                 (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
@@ -1027,7 +1046,15 @@ class NPUModelRunner(GPUModelRunner):
         num_reqs_padded = max(num_reqs, graph_num_reqs or 0)
         query_start_loc_np = np.empty(self.max_num_reqs + 2, dtype=np.int32)
         query_start_loc_np[0] = 0
-        np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
+        cpu_plan = get_cpu_input_plan(scheduler_output)
+        if (
+            cpu_plan is not None
+            and tuple(req_ids) == tuple(cpu_plan[0])
+            and not adaptive_verification_active
+        ):
+            query_start_loc_np[: num_reqs + 1] = cpu_plan[2]
+        else:
+            np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
         # Pad for full CUDA graph mode.
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
@@ -1045,7 +1072,13 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         query_start_loc = self.input_buffers.query_start_loc
-        async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        if packed_inputs:
+            idx_mapping, cu_num_logits, expanded_local_pos = copy_packed_inputs(
+                idx_mapping_np, query_start_loc_np, query_start_loc, self.device
+            )
+            expanded_idx_mapping = idx_mapping
+        else:
+            async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
         if adaptive_verification_active:
             cu_num_logits, query_start_loc, total_num_draft_tokens = adaptive_verification_manager.reallocate_drafts(

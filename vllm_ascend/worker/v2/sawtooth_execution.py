@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Runner-side logical admission and fixed virtual-stage execution."""
 
+import torch
+
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.worker.gpu.sawtooth import KeyedPPHandler
 
+from vllm_ascend import envs
 from vllm_ascend.worker.v2.sawtooth_metadata import SawtoothSASCache
 
 
@@ -57,6 +60,23 @@ def execute_empty(runner, output):
     return EMPTY_MODEL_RUNNER_OUTPUT
 
 
+def _write_positions(target, indices, values):
+    """Update only this round's request rows on the current compute stream."""
+    if not indices:
+        return
+    if len(indices) == 1:
+        target[indices[0]].fill_(values[0])
+        return
+    # Fresh staging tensors: never overwrite storage still used by another round.
+    # The pinned allocator tracks asynchronous copies; no device-to-host reads.
+    pinned = target.device.type == "npu"
+    rows = torch.tensor(indices, dtype=torch.int64, pin_memory=pinned)
+    positions = torch.tensor(values, dtype=target.dtype, pin_memory=pinned)
+    rows = rows.to(device=target.device, non_blocking=True)
+    positions = positions.to(device=target.device, non_blocking=True)
+    target.index_copy_(0, rows, positions)
+
+
 def execute_round(runner, output, intermediate):
     execution = output.sawtooth_execution
     if execution.is_first_round:
@@ -67,6 +87,8 @@ def execute_round(runner, output, intermediate):
     overlap = runner.pp_handler.allow_prefill_overlap
     if overlap:
         runner.pp_handler.begin_round(execution.round_id, steps)
+    batch_positions = overlap and envs.VLLM_ASCEND_SAWTOOTH_BATCH_POSITIONS
+    position_rows, position_values = [], []
     for rid, step in steps.items():
         index = runner.req_states.req_id_to_index[rid]
         if output.num_scheduled_tokens[rid] != step.token_end - step.token_start or (
@@ -84,7 +106,17 @@ def execute_round(runner, output, intermediate):
             runner.req_states.num_computed_prefill_tokens[index] = min(
                 step.token_start, runner.req_states.prefill_len.np[index]
             )
-            runner.req_states.num_computed_tokens.gpu[index].fill_(step.token_start)
+            if batch_positions:
+                position_rows.append(index)
+                position_values.append(step.token_start)
+            else:
+                runner.req_states.num_computed_tokens.gpu[index].fill_(step.token_start)
+    if batch_positions:
+        _write_positions(
+            runner.req_states.num_computed_tokens.gpu,
+            position_rows,
+            position_values,
+        )
     runner.pp_handler.batch_id = execution.batch_id
     runtime = runner.sawtooth_runtime
     local_tokens = None

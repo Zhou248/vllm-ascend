@@ -5,10 +5,13 @@ from collections.abc import Callable, Hashable
 
 import torch
 
+from vllm_ascend import envs
+
 
 class SawtoothSASCache:
     def __init__(self, *, enable_prefill: bool = True, enable_decode: bool = False):
         self._entries = {}
+        self._stream_fastpath = envs.VLLM_ASCEND_SAWTOOTH_SAS_STREAM_FASTPATH
         self.enable_prefill = enable_prefill
         self.enable_decode = enable_decode
         self.decode_signature = None
@@ -57,15 +60,20 @@ class SawtoothSASCache:
             # Never retain a builder's reusable scratch/output buffer.
             value = build().clone()
             event = None
+            producer_stream = None
             if value.device.type == "npu":
                 event = torch.npu.Event()
-                event.record(torch.npu.current_stream())
-            self._entries[key] = value, event
+                producer_stream = torch.npu.current_stream(value.device)
+                event.record(producer_stream)
+            self._entries[key] = value, event, producer_stream
         else:
-            value, event = entry
+            value, event, producer_stream = entry
             if event is not None:
-                stream = torch.npu.current_stream()
-                stream.wait_event(event)
+                stream = torch.npu.current_stream(value.device)
+                # FIFO orders producer and consumer on the same stream.
+                # Cross-stream reuse must still wait for the producer event.
+                if not self._stream_fastpath or stream != producer_stream:
+                    stream.wait_event(event)
                 # The chunk can retire on the host before this consumer finishes.
                 value.record_stream(stream)
         return value

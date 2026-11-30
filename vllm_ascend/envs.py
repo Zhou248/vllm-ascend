@@ -29,6 +29,18 @@ from typing import Any
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Packed Sawtooth input H2D, 0/1, default 0; non-sensitive.
+    "VLLM_ASCEND_SAWTOOTH_PACKED_INPUTS": lambda: os.getenv(
+        "VLLM_ASCEND_SAWTOOTH_PACKED_INPUTS", "0"
+    ) == "1",
+    # Experimental Sawtooth position batching. 0/1, default 0; non-sensitive.
+    "VLLM_ASCEND_SAWTOOTH_BATCH_POSITIONS": lambda: os.getenv(
+        "VLLM_ASCEND_SAWTOOTH_BATCH_POSITIONS", "0"
+    ) == "1",
+    # Skip SAS waits only on the producer stream. 0/1, default 0; non-sensitive.
+    "VLLM_ASCEND_SAWTOOTH_SAS_STREAM_FASTPATH": lambda: os.getenv(
+        "VLLM_ASCEND_SAWTOOTH_SAS_STREAM_FASTPATH", "0"
+    ) == "1",
     # Experimental Sawtooth pure-decode cos/sin lookup fusion. Default 0 (off),
     # valid values 0/1. Non-sensitive; does not change positions or cache values.
     "VLLM_ASCEND_FUSED_ROPE_GATHER": lambda: os.getenv("VLLM_ASCEND_FUSED_ROPE_GATHER", "0") == "1",

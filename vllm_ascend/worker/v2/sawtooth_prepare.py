@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pack graph-external input descriptions without reusing live device storage."""
+
+import numpy as np
+import torch
+from vllm.utils.torch_utils import async_tensor_h2d
+
+
+def pack_input_arrays(idx_mapping, query_start_loc):
+    arrays = (
+        np.ascontiguousarray(idx_mapping, dtype=np.int64),
+        np.ascontiguousarray(query_start_loc, dtype=np.int32),
+        np.arange(len(idx_mapping) + 1, dtype=np.int32),
+        np.zeros(len(idx_mapping), dtype=np.int32),
+    )
+    offsets = []
+    size = 0
+    for array in arrays:
+        if array.ndim != 1:
+            raise ValueError("Packed input descriptions must be vectors")
+        size = (size + 7) // 8 * 8
+        offsets.append((size, size + array.nbytes))
+        size += array.nbytes
+    packet = np.zeros(size, dtype=np.uint8)
+    for array, (start, end) in zip(arrays, offsets):
+        packet[start:end] = array.view(np.uint8)
+    return packet, tuple(offsets)
+
+
+def copy_packed_inputs(idx_mapping, query_start_loc, query_out, device):
+    packet, offsets = pack_input_arrays(idx_mapping, query_start_loc)
+    storage = async_tensor_h2d(packet, device=device)
+    dtypes = (torch.int64, torch.int32, torch.int32, torch.int32)
+    views = tuple(storage[start:end].view(dtype) for (start, end), dtype in zip(offsets, dtypes))
+    # Keep the captured query buffer address and compute-stream write order.
+    query_out.copy_(views[1], non_blocking=True)
+    return views[0], views[2], views[3]

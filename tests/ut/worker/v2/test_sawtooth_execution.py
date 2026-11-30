@@ -16,7 +16,9 @@ from vllm.v1.worker.gpu.sawtooth import KeyedPPHandler
 from vllm_ascend.worker.v2.sawtooth_execution import _admit, execute_empty, execute_round
 
 
-def test_interleaved_prompt_chunks_restore_each_groups_own_positions():
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_interleaved_prompt_chunks_restore_each_groups_own_positions(monkeypatch, enabled):
+    monkeypatch.setenv("VLLM_ASCEND_SAWTOOTH_BATCH_POSITIONS", enabled)
     runner = make_runner()
     runner.pp_handler.allow_prefill_overlap = True
     runner.pp_handler.native.is_last_rank = True
@@ -271,3 +273,54 @@ def test_sas_cache_survives_interleaving_and_retires_on_last_round_or_failure(fa
     assert observed[0] is not observed[1]
     assert not runner.sawtooth_runtime.sas_metadata_caches
     assert runner.model_state.sawtooth_sas_cache is None
+
+@pytest.mark.parametrize("rows,values", [
+    ([], []), ([3], [10240]), ([3, 0, 5], [10240, 131072, 7]),
+])
+def test_batched_positions_preserve_unselected_rows_and_row_order(rows, values):
+    from vllm_ascend.worker.v2.sawtooth_execution import _write_positions
+    target = torch.arange(8, dtype=torch.int32)
+    expected = target.clone()
+    for row, value in zip(rows, values):
+        expected[row] = value
+    _write_positions(target, rows, values)
+    assert torch.equal(target, expected)
+
+
+def test_batched_positions_restore_older_chunk_then_reused_slot():
+    from vllm_ascend.worker.v2.sawtooth_execution import _write_positions
+    target = torch.zeros(4, dtype=torch.int32)
+    for rows, values in [
+        ([0, 2], [0, 100]), ([0, 2], [10240, 200]),
+        ([0, 2], [0, 100]), ([2, 1], [0, 131072]),
+    ]:
+        _write_positions(target, rows, values)
+        assert target[rows].tolist() == values
+    assert target.tolist() == [0, 131072, 0, 0]
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_multi_request_round_restores_positions_before_forward(monkeypatch, enabled):
+    monkeypatch.setenv("VLLM_ASCEND_SAWTOOTH_BATCH_POSITIONS", enabled)
+    runner = make_runner()
+    runner.pp_handler.allow_prefill_overlap = True
+    runner.req_states.req_id_to_index = {"a": 2, "b": 0}
+    runner.req_states.num_computed_tokens_np = np.zeros(4, dtype=np.int32)
+    runner.req_states.num_computed_prefill_tokens = np.zeros(4, dtype=np.int32)
+    runner.req_states.prefill_len = SimpleNamespace(np=np.array([64, 0, 16384, 0]))
+    runner.req_states.num_computed_tokens = SimpleNamespace(
+        gpu=torch.zeros(4, dtype=torch.int32)
+    )
+    runner.sawtooth_runtime.activate = lambda _: nullcontext()
+    output = make_output(scheduled={"a": 8, "b": 1})
+    output.sawtooth_request_steps = {
+        "a": SawtoothRequestStep("a", 0, 0, 10240, 10248, False),
+        "b": SawtoothRequestStep("b", 0, 0, 100, 101, True),
+    }
+    output.sawtooth_execution = SawtoothExecution(0, 0, 2, 0, 0, 1, "p")
+    observed = []
+    runner.execute_model = lambda *args: observed.append(
+        runner.req_states.num_computed_tokens.gpu.tolist()
+    )
+    execute_round(runner, output, None)
+    assert observed == [[100, 0, 10240, 0]]
+    assert runner.req_states.num_computed_prefill_tokens.tolist() == [64, 0, 10240, 0]
