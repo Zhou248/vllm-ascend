@@ -50,3 +50,36 @@ def test_each_packet_region_is_aligned_and_disjoint():
 def test_bad_shape_is_rejected():
     with pytest.raises(ValueError):
         prepare.pack_input_arrays(np.zeros((2, 2), dtype=np.int64), np.arange(3))
+
+
+@pytest.mark.parametrize("count", [0, 1, 8, 16, 62, 64])
+def test_batch_seq_lens_preserves_shared_storage_and_padding(count):
+    from types import SimpleNamespace
+
+    cpu = torch.full((66,), -1, dtype=torch.int32)
+    view = cpu.numpy()
+    ids = [str(i) for i in reversed(range(count))]
+    steps = {key: SimpleNamespace(token_end=131072 + int(key)) for key in ids}
+    ptr = cpu.data_ptr()
+    prepare.copy_sawtooth_seq_lens(view, ids, steps)
+    assert cpu.data_ptr() == ptr
+    assert cpu[:count].tolist() == [steps[key].token_end for key in ids]
+    assert cpu[count:].tolist() == [-1] * (66 - count)
+    # Reusing physical storage must consume this round's positions, not old ones.
+    steps = {key: SimpleNamespace(token_end=int(key) + 7) for key in ids}
+    prepare.copy_sawtooth_seq_lens(view, ids, steps)
+    assert cpu[:count].tolist() == [steps[key].token_end for key in ids]
+
+
+def test_batch_seq_lens_missing_request_does_not_partially_write():
+    from types import SimpleNamespace
+
+    view = np.full(4, -1, dtype=np.int32)
+    with pytest.raises(KeyError):
+        prepare.copy_sawtooth_seq_lens(view, ["a", "missing"], {"a": SimpleNamespace(token_end=9)})
+    assert view.tolist() == [-1] * 4
+
+
+def test_batch_seq_lens_capacity_guard():
+    with pytest.raises(ValueError, match="exceeds"):
+        prepare.copy_sawtooth_seq_lens(np.zeros(1, dtype=np.int32), ["a", "b"], {})

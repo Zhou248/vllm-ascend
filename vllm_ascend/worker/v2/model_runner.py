@@ -1547,8 +1547,13 @@ class NPUModelRunner(GPUModelRunner):
         if steps is not None:
             # A virtual round owns immutable positions. A physical-runner D2H
             # snapshot may belong to another in-flight prompt chunk.
-            for i, req_id in enumerate(req_ids):
-                self.input_buffers.seq_lens_cpu[i] = steps[req_id].token_end
+            if ascend_envs.VLLM_ASCEND_SAWTOOTH_BATCH_SEQ_LENS:
+                from vllm_ascend.worker.v2.sawtooth_prepare import copy_sawtooth_seq_lens
+
+                copy_sawtooth_seq_lens(self.input_buffers.seq_lens_np, req_ids, steps)
+            else:
+                for i, req_id in enumerate(req_ids):
+                    self.input_buffers.seq_lens_cpu[i] = steps[req_id].token_end
             return
 
         # Wait for and consume the snapshot only when its producer runs.

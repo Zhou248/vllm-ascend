@@ -29,6 +29,16 @@ from typing import Any
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Sawtooth single-pair shared output add. 0/1, default 0; non-sensitive.
+    "VLLM_ASCEND_SAWTOOTH_DIRECT_SHARED_ADD": lambda: os.getenv(
+        "VLLM_ASCEND_SAWTOOTH_DIRECT_SHARED_ADD", "0"
+    ) == "1",
+
+    # Batch immutable Sawtooth CPU lengths. 0/1, default 0; non-sensitive.
+    "VLLM_ASCEND_SAWTOOTH_BATCH_SEQ_LENS": lambda: os.getenv(
+        "VLLM_ASCEND_SAWTOOTH_BATCH_SEQ_LENS", "0"
+    ) == "1",
+
     # Packed Sawtooth input H2D, 0/1, default 0; non-sensitive.
     "VLLM_ASCEND_SAWTOOTH_PACKED_INPUTS": lambda: os.getenv(
         "VLLM_ASCEND_SAWTOOTH_PACKED_INPUTS", "0"
