@@ -51,7 +51,7 @@ exec "$WORKSPACE/.venv/bin/python" -P -m vllm.entrypoints.cli.main serve /mnt/sh
     --port 14752 \
     --block-size 32 \
     --attention_config.indexer_kv_dtype int8 \
-    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1,2,4,8,16,32,64]}' \
+    --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
     --profiler-config '{"profiler": "torch", "torch_profiler_dir": "/mnt/share/z00909726/sawtooth-runtime-refactor/profiling/native", "torch_profiler_with_stack": true, "torch_profiler_record_shapes": false, "ignore_frontend": true}' \
     --additional-config '{
     "ascend_compilation_config": {
@@ -64,19 +64,10 @@ exec "$WORKSPACE/.venv/bin/python" -P -m vllm.entrypoints.cli.main serve /mnt/sh
     "enable_force_eplb": false,
     "enable_cpu_binding": true,
     "multistream_overlap_shared_expert": false,
-    "pp_transport": {
-        "pack_samples": true
-    },
-    "ascend_host_submit": {
-        "batch_seq_lens": true,
-        "direct_shared_add": true,
-        "batch_positions": true,
-        "sas_stream_fastpath": true,
-        "packed_inputs": true,
-        "fused_pcp_block_tables": true,
-        "fused_rope_gather": true
-    },
     "sawtooth_pipeline": {
-        "enabled": false
+        "enabled": false,
+        "virtual_size": 2,
+        "max_live_batches": 3,
+        "enable_early_admission": false
     }
 }'

@@ -61,9 +61,9 @@ launcher drops those ineffective assignments.
 
 See `examples/sawtooth_runtime/run_deepseek_v4_flash_{native,sawtooth}.sh`.
 They use the same source trees, model, MBT=16384, HCCL buffers=2048 MiB, PCP8,
-MC2 and graph configuration. Both enable the shared transport/host-submit
-configuration; Sawtooth-specific eligibility checks remain effective only in
-Sawtooth execution. The native script disables `sawtooth_pipeline`.
+MC2 and FULL_DECODE_ONLY. Native PP uses its original automatic graph sizes and
+standard scheduler. Its transport and host-submit options default to off. The
+Sawtooth launcher selects explicit capture sizes and enables its optimizations.
 
 The scripts deliberately use `FULL_DECODE_ONLY`, with static and super kernels
 disabled. They do not include the later decode-tier experiment. Profiling is
