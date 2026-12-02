@@ -416,3 +416,22 @@ def test_stage_attention_groups_exclude_draft_layers_before_layer_index_parsing(
     )
     sawtooth_graph.make_stage_attention_groups(runner, SimpleNamespace(start_layer=32, end_layer=43))
     assert created == ["model.layers.40.attn"]
+
+
+def test_stage_view_initializes_its_own_v41_builders(monkeypatch):
+    from vllm_ascend.worker.v2 import utils
+
+    original_groups = [[object()]]
+    rebuilt_groups = [[object()]]
+    runner = SimpleNamespace(
+        vllm_config=object(), model_state=SimpleNamespace(), attn_groups=original_groups,
+        update_stream=object(), dp_size=1, speculative_config=None,
+    )
+    prepare = Mock()
+    monkeypatch.setattr(sawtooth_graph, "set_current_vllm_config", lambda _: nullcontext())
+    monkeypatch.setattr(sawtooth_graph, "make_stage_attention_groups", lambda *_: rebuilt_groups)
+    monkeypatch.setattr(utils, "prepare_v41_source_rope", prepare)
+    view = sawtooth_graph.make_stage_runner_view(runner, object(), object(), model_state=SimpleNamespace())
+    prepare.assert_called_once_with(view)
+    assert view.attn_groups is rebuilt_groups
+    assert runner.attn_groups is original_groups
