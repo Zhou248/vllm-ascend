@@ -180,7 +180,7 @@ def make_stage_runner_view(runner, stage, model, *, model_state=None):
         if metadata is not None:
             state.device_metadata = type(metadata)()
         groups = make_stage_attention_groups(runner, stage)
-    return SimpleNamespace(
+    view = SimpleNamespace(
         model_state=state,
         attn_groups=groups,
         update_stream=runner.update_stream,
@@ -188,6 +188,14 @@ def make_stage_runner_view(runner, stage, model, *, model_state=None):
         speculative_config=runner.speculative_config,
         pcp_manager=None,
     )
+    if any(view.attn_groups):
+        # Virtual stages rebuild metadata builders after native MRV2 initialization.
+        # Bind source RoPE and pick stable PCP owners for these exact builders.
+        from vllm_ascend.worker.v2.utils import prepare_v41_source_rope
+
+        with set_current_vllm_config(runner.vllm_config):
+            prepare_v41_source_rope(view)
+    return view
 
 
 def stage_output_to_lease(output, lease_output, *, ready_event=None):
