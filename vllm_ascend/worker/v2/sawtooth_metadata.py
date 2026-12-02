@@ -5,13 +5,11 @@ from collections.abc import Callable, Hashable
 
 import torch
 
-from vllm_ascend import envs
-
 
 class SawtoothSASCache:
-    def __init__(self, *, enable_prefill: bool = True, enable_decode: bool = False):
+    def __init__(self, *, enable_prefill: bool = True, enable_decode: bool = False, stream_fastpath: bool = False):
         self._entries = {}
-        self._stream_fastpath = envs.VLLM_ASCEND_SAWTOOTH_SAS_STREAM_FASTPATH
+        self._stream_fastpath = stream_fastpath
         self.enable_prefill = enable_prefill
         self.enable_decode = enable_decode
         self.decode_signature = None

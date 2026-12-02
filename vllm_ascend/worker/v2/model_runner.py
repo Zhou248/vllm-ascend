@@ -54,7 +54,6 @@ from vllm.v1.worker.gpu.model_runner import (
 )
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
-from vllm_ascend import envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -969,15 +968,12 @@ class NPUModelRunner(GPUModelRunner):
         idx_mapping_np = batch_req_state.idx_mapping_np
         packed_inputs = (
             getattr(self, "_sawtooth_active", False)
-            and ascend_envs.VLLM_ASCEND_SAWTOOTH_PACKED_INPUTS
+            and self.ascend_config.ascend_host_submit.packed_inputs
             and self.speculative_config is None
             and not scheduler_output.scheduled_spec_decode_tokens
             and self.adaptive_verification is None
         )
-        idx_mapping = (
-            None if packed_inputs
-            else async_copy_to_gpu(idx_mapping_np, device=self.device)
-        )
+        idx_mapping = None if packed_inputs else async_copy_to_gpu(idx_mapping_np, device=self.device)
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -1006,15 +1002,9 @@ class NPUModelRunner(GPUModelRunner):
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = (
-                None if packed_inputs
-                else torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
-            )
+            cu_num_logits = None if packed_inputs else torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = (
-                None if packed_inputs
-                else torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
-            )
+            expanded_local_pos = None if packed_inputs else torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
         else:
             num_draft_tokens_per_req = np.fromiter(
                 (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
@@ -1047,11 +1037,7 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc_np = np.empty(self.max_num_reqs + 2, dtype=np.int32)
         query_start_loc_np[0] = 0
         cpu_plan = get_cpu_input_plan(scheduler_output)
-        if (
-            cpu_plan is not None
-            and tuple(req_ids) == tuple(cpu_plan[0])
-            and not adaptive_verification_active
-        ):
+        if cpu_plan is not None and tuple(req_ids) == tuple(cpu_plan[0]) and not adaptive_verification_active:
             query_start_loc_np[: num_reqs + 1] = cpu_plan[2]
         else:
             np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
@@ -1547,7 +1533,7 @@ class NPUModelRunner(GPUModelRunner):
         if steps is not None:
             # A virtual round owns immutable positions. A physical-runner D2H
             # snapshot may belong to another in-flight prompt chunk.
-            if ascend_envs.VLLM_ASCEND_SAWTOOTH_BATCH_SEQ_LENS:
+            if self.ascend_config.ascend_host_submit.batch_seq_lens:
                 from vllm_ascend.worker.v2.sawtooth_prepare import copy_sawtooth_seq_lens
 
                 copy_sawtooth_seq_lens(self.input_buffers.seq_lens_np, req_ids, steps)

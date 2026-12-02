@@ -31,6 +31,7 @@ from vllm.utils.math_utils import cdiv
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+from vllm_ascend.host_submit_config import HostSubmitConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -625,6 +626,7 @@ class AscendConfig:
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
+    ascend_host_submit: HostSubmitConfig = dataclasses.field(default_factory=HostSubmitConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
@@ -1844,6 +1846,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # Upstream pipeline planning and per-stage compile cache identity.
         # Preserve these on VllmConfig; they are not AscendConfig fields.
         "sawtooth_pipeline",
+        "pp_transport",
         "sawtooth_stage_identity",
         # Consumed in derive_and_validate as the SP MoE switch. Not an
         # AscendConfig field, so strip it before extra="forbid" validation.

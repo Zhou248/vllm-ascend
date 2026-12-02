@@ -144,27 +144,31 @@ def test_global_decode_scope_keeps_capture_dummy_and_prefill_guards():
         assert cache.for_input(local, full_graph=True, global_batch=global_batch, **flags) is None
         assert cache.decode_signature is None
 
+
 def test_stream_fastpath_keeps_cross_stream_dependency_and_lifetime(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
+
     import pytest
 
     for enabled in ["0", "1"]:
-        monkeypatch.setenv("VLLM_ASCEND_SAWTOOTH_SAS_STREAM_FASTPATH", enabled)
         producer = SimpleNamespace(wait_event=Mock())
         consumer = SimpleNamespace(wait_event=Mock())
         active = [producer]
         event = SimpleNamespace(record=Mock())
-        monkeypatch.setattr(torch, "npu", SimpleNamespace(
-            Event=lambda: event,
-            current_stream=lambda device=None: active[0],
-        ), raising=False)
-        value = SimpleNamespace(
-            device=SimpleNamespace(type="npu"), record_stream=Mock()
+        monkeypatch.setattr(
+            torch,
+            "npu",
+            SimpleNamespace(
+                Event=lambda event=event: event,
+                current_stream=lambda device=None, active=active: active[0],
+            ),
+            raising=False,
         )
-        scratch = SimpleNamespace(clone=lambda: value)
-        cache = SawtoothSASCache()
-        cache.get_or_build("k", lambda: scratch)
+        value = SimpleNamespace(device=SimpleNamespace(type="npu"), record_stream=Mock())
+        scratch = SimpleNamespace(clone=lambda value=value: value)
+        cache = SawtoothSASCache(stream_fastpath=enabled == "1")
+        cache.get_or_build("k", lambda scratch=scratch: scratch)
         cache.get_or_build("k", lambda: pytest.fail("unexpected rebuild"))
         assert producer.wait_event.call_count == (0 if enabled == "1" else 1)
         active[0] = consumer

@@ -17,7 +17,11 @@ import vllm_ascend.worker.v2.pcp_manager as module
     ],
 )
 def test_manager_initialization_warms_only_enabled_usable_tables(monkeypatch, enabled, groups, has_tables, expected):
-    monkeypatch.setenv("VLLM_ASCEND_FUSED_PCP_BLOCK_TABLES", "1" if enabled else "0")
+    monkeypatch.setattr(
+        module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(ascend_host_submit=SimpleNamespace(fused_pcp_block_tables=enabled)),
+    )
     warmup = Mock()
     monkeypatch.setattr(module, "warmup_fused_gather", warmup, raising=False)
     tables = (

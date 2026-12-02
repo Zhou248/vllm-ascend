@@ -1,4 +1,5 @@
 """Protocol tests prepared locally; run against the isolated candidate before edits."""
+
 from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -6,7 +7,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-
 from vllm.v1.worker.gpu import pp_utils
 
 
@@ -33,10 +33,14 @@ def batch(rows=2, mixed=False, no_samples=False):
         prompt[:] = 1000
     mapping = np.arange(rows, dtype=np.int32)
     return SimpleNamespace(
-        num_reqs=rows, num_computed_tokens_np=computed, prefill_len_np=prompt,
+        num_reqs=rows,
+        num_computed_tokens_np=computed,
+        prefill_len_np=prompt,
         num_scheduled_tokens=np.ones(rows, dtype=np.int32),
-        is_prefilling_np=prompt > computed, max_seq_len_np=None,
-        idx_mapping_np=mapping, idx_mapping=torch.from_numpy(mapping.copy()),
+        is_prefilling_np=prompt > computed,
+        max_seq_len_np=None,
+        idx_mapping_np=mapping,
+        idx_mapping=torch.from_numpy(mapping.copy()),
     )
 
 
@@ -46,15 +50,16 @@ def transport(monkeypatch):
     sent = []
     receiving = [False]
     recorded = []
-    monkeypatch.setattr(torch.cuda, 'stream', lambda _: nullcontext())
-    monkeypatch.setattr(torch.cuda, 'current_stream', lambda _: Stream())
-    monkeypatch.setattr(torch.cuda, 'Stream', lambda _: Stream())
-    monkeypatch.setattr(torch.Tensor, 'record_stream', lambda t, s: recorded.append((t, s)))
-    monkeypatch.setattr(pp_utils.current_platform, 'is_xpu', lambda: False)
-    monkeypatch.setattr(pp_utils, 'async_tensor_h2d', lambda data, device: torch.tensor(data))
-    group = SimpleNamespace(is_last_rank=True, last_rank=1, world_size=2,
-                            make_sibling_device_group=lambda **_: object())
-    monkeypatch.setattr(pp_utils, 'get_pp_group', lambda: group)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: Stream())
+    monkeypatch.setattr(torch.cuda, "Stream", lambda _: Stream())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda t, s: recorded.append((t, s)))
+    monkeypatch.setattr(pp_utils.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(pp_utils, "async_tensor_h2d", lambda data, device: torch.tensor(data))
+    group = SimpleNamespace(
+        is_last_rank=True, last_rank=1, world_size=2, make_sibling_device_group=lambda **_: object()
+    )
+    monkeypatch.setattr(pp_utils, "get_pp_group", lambda: group)
 
     def broadcast(tensor, *, src, group):
         assert src == 1
@@ -66,23 +71,21 @@ def transport(monkeypatch):
             sent.append(tensor.clone())
             wire.append(tensor.clone())
 
-    monkeypatch.setattr(torch.distributed, 'broadcast', broadcast)
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
 
     def handlers(enabled=True, speculative=0):
-        monkeypatch.setenv('VLLM_ASCEND_PACKED_PP_SAMPLES', '1' if enabled else '0')
         group.is_last_rank = True
-        sender = pp_utils.PPHandler(8, speculative, torch.device('cpu'))
+        sender = pp_utils.PPHandler(8, speculative, torch.device("cpu"), pack_samples=enabled)
         group.is_last_rank = False
-        receiver = pp_utils.PPHandler(8, speculative, torch.device('cpu'))
+        receiver = pp_utils.PPHandler(8, speculative, torch.device("cpu"), pack_samples=enabled)
         receiver.queue = deque([None])
         return sender, receiver
 
-    return SimpleNamespace(wire=wire, sent=sent, receiving=receiving,
-                           recorded=recorded, handlers=handlers)
+    return SimpleNamespace(wire=wire, sent=sent, receiving=receiving, recorded=recorded, handlers=handlers)
 
 
-@pytest.mark.parametrize('rows', [1, 2, 4])
-@pytest.mark.parametrize('enabled', [False, True])
+@pytest.mark.parametrize("rows", [1, 2, 4])
+@pytest.mark.parametrize("enabled", [False, True])
 def test_exact_bits_and_collective_count(transport, rows, enabled):
     sender, receiver = transport.handlers(enabled)
     data = batch(rows)
@@ -117,8 +120,8 @@ def test_mixed_batch_and_freed_generation_are_masked_at_consumption(transport):
     assert pending.need_sampled_mask.tolist() == [False, True, True, True]
     receiver.on_req_idx_freed(1)
     output = receiver.get_prev_sampled_outputs()
-    assert output['idx_mapping'].tolist() == [-1, -1, 2, 3]
-    assert torch.equal(output['sampled_tokens'], tokens)
+    assert output["idx_mapping"].tolist() == [-1, -1, 2, 3]
+    assert torch.equal(output["sampled_tokens"], tokens)
     assert pending.event in receiver.main_stream.waits
 
 
@@ -145,8 +148,9 @@ def test_pending_payload_is_not_overwritten_by_next_receive(transport):
 def test_no_sample_batch_skips_all_collectives(transport):
     sender, receiver = transport.handlers()
     data = batch(no_samples=True)
-    sender.broadcast(torch.zeros(2, 1, dtype=torch.int64),
-                     torch.zeros(2, dtype=torch.int32), torch.zeros(2, dtype=torch.int32), data)
+    sender.broadcast(
+        torch.zeros(2, 1, dtype=torch.int64), torch.zeros(2, dtype=torch.int32), torch.zeros(2, dtype=torch.int32), data
+    )
     transport.receiving[0] = True
     assert not receiver.receive(data)
     assert not transport.sent and not transport.wire

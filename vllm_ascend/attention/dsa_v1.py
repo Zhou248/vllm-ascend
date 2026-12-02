@@ -19,7 +19,6 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -783,6 +782,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.kv_cache_spec = kv_cache_spec
         self.metadata_cls = metadata_cls if metadata_cls is not None else AscendDSAMetadata
         self.vllm_config = vllm_config
+        self._fused_rope_gather = get_ascend_config().ascend_host_submit.fused_rope_gather
         self.model_config = vllm_config.model_config
         # Declarative JIT warmup for the fused Q-RMS kernel (upstream-style
         # registry window is held open by the model runner while builders are
@@ -1400,7 +1400,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
                 use_cache=can_use_rope_cache and self.num_prefills == 0 and not is_dspark,
                 use_fused_gather=(
                     HAS_TRITON
-                    and envs.VLLM_ASCEND_FUSED_ROPE_GATHER
+                    and self._fused_rope_gather
                     and full_graph_mode
                     and cache.get("sawtooth_sas_decode", False)
                     and self.num_prefills == 0

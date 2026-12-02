@@ -1,0 +1,9 @@
+# Fork branch fragment; no upstream PR number has been assigned.
+pr: null
+entries:
+  - category: breaking
+    text: >-
+      Moved the Sawtooth host-submit and packed PP sample feature switches from
+      environment variables to additional_config.ascend_host_submit and
+      additional_config.pp_transport. The new launchers explicitly preserve
+      the deployed settings; legacy feature environment variables are ignored.

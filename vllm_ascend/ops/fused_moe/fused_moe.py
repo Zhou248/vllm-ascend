@@ -19,7 +19,6 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from vllm.config import get_current_vllm_config
-from vllm_ascend import envs as ascend_envs
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -31,6 +30,7 @@ from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import PreparedSharedExpertInput, RoutedMoEMilestones
@@ -116,10 +116,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         self.hidden_size = moe_config.hidden_dim
         # Single-pair out-of-place add experiment; preserve the default route.
         self._sawtooth_direct_shared_add = (
-            ascend_envs.VLLM_ASCEND_SAWTOOTH_DIRECT_SHARED_ADD
-            and get_current_vllm_config().additional_config.get(
-                "sawtooth_pipeline", {}
-            ).get("enabled", False)
+            get_ascend_config().ascend_host_submit.direct_shared_add
+            and get_current_vllm_config().additional_config.get("sawtooth_pipeline", {}).get("enabled", False)
         )
 
         self.quant_type = routed_experts.quant_type

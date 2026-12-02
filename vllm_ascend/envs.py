@@ -29,31 +29,6 @@ from typing import Any
 
 
 env_variables: dict[str, Callable[[], Any]] = {
-    # Sawtooth single-pair shared output add. 0/1, default 0; non-sensitive.
-    "VLLM_ASCEND_SAWTOOTH_DIRECT_SHARED_ADD": lambda: os.getenv(
-        "VLLM_ASCEND_SAWTOOTH_DIRECT_SHARED_ADD", "0"
-    ) == "1",
-
-    # Batch immutable Sawtooth CPU lengths. 0/1, default 0; non-sensitive.
-    "VLLM_ASCEND_SAWTOOTH_BATCH_SEQ_LENS": lambda: os.getenv(
-        "VLLM_ASCEND_SAWTOOTH_BATCH_SEQ_LENS", "0"
-    ) == "1",
-
-    # Packed Sawtooth input H2D, 0/1, default 0; non-sensitive.
-    "VLLM_ASCEND_SAWTOOTH_PACKED_INPUTS": lambda: os.getenv(
-        "VLLM_ASCEND_SAWTOOTH_PACKED_INPUTS", "0"
-    ) == "1",
-    # Experimental Sawtooth position batching. 0/1, default 0; non-sensitive.
-    "VLLM_ASCEND_SAWTOOTH_BATCH_POSITIONS": lambda: os.getenv(
-        "VLLM_ASCEND_SAWTOOTH_BATCH_POSITIONS", "0"
-    ) == "1",
-    # Skip SAS waits only on the producer stream. 0/1, default 0; non-sensitive.
-    "VLLM_ASCEND_SAWTOOTH_SAS_STREAM_FASTPATH": lambda: os.getenv(
-        "VLLM_ASCEND_SAWTOOTH_SAS_STREAM_FASTPATH", "0"
-    ) == "1",
-    # Experimental Sawtooth pure-decode cos/sin lookup fusion. Default 0 (off),
-    # valid values 0/1. Non-sensitive; does not change positions or cache values.
-    "VLLM_ASCEND_FUSED_ROPE_GATHER": lambda: os.getenv("VLLM_ASCEND_FUSED_ROPE_GATHER", "0") == "1",
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

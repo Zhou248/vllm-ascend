@@ -3,12 +3,10 @@
 """Runner-side logical admission and fixed virtual-stage execution."""
 
 import torch
-
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.worker.gpu.sawtooth import KeyedPPHandler
 
-from vllm_ascend import envs
 from vllm_ascend.worker.v2.sawtooth_metadata import SawtoothSASCache
 
 
@@ -87,7 +85,7 @@ def execute_round(runner, output, intermediate):
     overlap = runner.pp_handler.allow_prefill_overlap
     if overlap:
         runner.pp_handler.begin_round(execution.round_id, steps)
-    batch_positions = overlap and envs.VLLM_ASCEND_SAWTOOTH_BATCH_POSITIONS
+    batch_positions = overlap and runner.ascend_config.ascend_host_submit.batch_positions
     position_rows, position_values = [], []
     for rid, step in steps.items():
         index = runner.req_states.req_id_to_index[rid]
@@ -132,6 +130,7 @@ def execute_round(runner, output, intermediate):
             caches[cache_key] = SawtoothSASCache(
                 enable_prefill=runtime.plan.config.enable_sas_metadata_reuse,
                 enable_decode=runtime.plan.config.enable_decode_sas_metadata_reuse,
+                stream_fastpath=runner.ascend_config.ascend_host_submit.sas_stream_fastpath,
             )
         sas_cache = caches.get(cache_key)
     with runtime.activate(execution.round_id):

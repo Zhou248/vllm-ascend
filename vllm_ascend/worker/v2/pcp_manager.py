@@ -17,7 +17,6 @@
 # This file is a part of the vllm-ascend project.
 #
 
-import os
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 
@@ -36,6 +35,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.gpu.states import RequestState
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import is_pcp_decode_sharding_enabled
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import vllm_version_is
@@ -142,7 +142,7 @@ class AscendPCPManager(PCPManager):
         # piecewise/FULL graphs where each rank pads its local batch to the
         # same global padded length.
         self._sampling_hidden_restored = False
-        self._fused_pcp_gather_enabled = os.environ.get("VLLM_ASCEND_FUSED_PCP_BLOCK_TABLES", "0") == "1"
+        self._fused_pcp_gather_enabled = get_ascend_config().ascend_host_submit.fused_pcp_block_tables
         self._prepared_global_gather = None
         # Dummy graph capture deliberately follows the upstream path. Load the
         # fused kernel separately, before real requests can shrink the batch.
