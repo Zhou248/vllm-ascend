@@ -67,6 +67,19 @@ class AscendDeepseekV41ForCausalLM(
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     language_model_cls = AscendDeepseekV41LLMForCausalLM
 
+    @property
+    def sawtooth_plan(self):
+        return self.language_model.sawtooth_plan
+
+    def get_sawtooth_stage(self, group_id):
+        return self.language_model.get_sawtooth_stage(group_id)
+
+    def get_sawtooth_carry_schema(self, group_id, num_tokens):
+        return self.language_model.get_sawtooth_carry_schema(group_id, num_tokens)
+
+    def sawtooth_cache_layers(self, group_id):
+        return self.language_model.model.stage_cache_layer_names[group_id]
+
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         # With the Ascend attention custom op enabled, forward_oot uses FIA
         # even when the upstream backend marker is TORCH_SDPA. The upstream

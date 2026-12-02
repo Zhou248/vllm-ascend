@@ -2285,3 +2285,8 @@ def test_local_request_capacity_comes_from_pcp_input_buffers(capacity):
     manager = AscendPCPManager.__new__(AscendPCPManager)
     manager._input_buffers = SimpleNamespace(max_num_reqs=capacity)
     assert manager.max_num_local_reqs == capacity
+
+
+@pytest.fixture(autouse=True)
+def _disable_unconfigured_lmhead_tp_for_cpu_contract(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", lambda: False)

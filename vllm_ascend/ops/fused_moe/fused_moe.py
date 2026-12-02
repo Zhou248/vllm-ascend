@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -155,6 +156,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         )
         self._gate = gate
         self.hidden_size = moe_config.hidden_dim
+        # Single-pair out-of-place add experiment; preserve the default route.
+        self._sawtooth_direct_shared_add = (
+            get_ascend_config().ascend_host_submit.direct_shared_add
+            and get_current_vllm_config().additional_config.get("sawtooth_pipeline", {}).get("enabled", False)
+        )
 
         # Resolved once so the hot path never reads the config. See
         # ``_plain_tail_add_enabled`` for why the graph modes keep foreach.
@@ -315,7 +321,10 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         fused_output = self.apply_routed_output_transform(fused_output)
 
         if shared_output is not None:
-            result = self._combine_shared_and_routed_output(shared_output, fused_output)
+            if self._sawtooth_direct_shared_add:
+                result = torch.add(shared_output, fused_output)
+            else:
+                result = self._combine_shared_and_routed_output(shared_output, fused_output)
         else:
             result = fused_output
 
