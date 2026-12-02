@@ -583,3 +583,40 @@ def test_replay_preserves_pp_states_and_full_source_writes(runtime, monkeypatch,
         for actual_value, expected_value in zip(actual_aux, expected_aux):
             torch.testing.assert_close(actual_value[selected], expected_value[selected], rtol=0, atol=0)
         assert writes == ([positions.tolist()] if rows is not None else [])
+
+
+def test_sawtooth_v41_revisits_ranks_without_reexecuting_layers(monkeypatch):
+    from vllm.distributed.sawtooth import StageSpec
+
+    embedding = torch.nn.Embedding(8, 4, dtype=torch.bfloat16)
+    ids, positions = torch.tensor([2, 5, 1]), torch.arange(3)
+    group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(v41_model, "get_pp_group", lambda: group)
+    reference = _model_stage(0, 8, embedding, False, num_layers=8)
+    reference.aux_hidden_state_layers = ()
+    expected = reference(ids, positions, None)
+    ranks = [_model_stage(0, 8, embedding, False, num_layers=8) for _ in range(2)]
+    calls = []
+    for rank, decoder in enumerate(ranks):
+        decoder.aux_hidden_state_layers = ()
+        decoder.stage_states = {}
+        decoder.stage_transports = {}
+        for i, layer in enumerate(decoder.layers):
+            if i // 2 % 2 == rank:
+                layer.register_forward_hook(lambda module, args, out: calls.append(module.layer_idx))
+            else:
+                decoder.layers[i] = v41_model.PPMissingLayer()
+    carry = None
+    for i in range(4):
+        rank = i % 2
+        group.is_first_rank, group.is_last_rank = rank == 0, rank == 1
+        stage = StageSpec(i, rank, i // 2, 2*i, 2*i+2, i == 0, i == 3)
+        decoder = ranks[rank]
+        decoder.stage_states[i] = SimpleNamespace(reset=lambda: None)
+        decoder.stage_transports[str(i)] = None
+        carry = decoder.forward_sawtooth_stage(stage, ids if i == 0 else None, positions, carry)
+        if not stage.is_last:
+            torch.testing.assert_close(carry["sawtooth_token_ids"], ids.int())
+            assert carry["pre_mix"].shape == (3, 4)
+    torch.testing.assert_close(carry, expected, rtol=0, atol=0)
+    assert calls == list(range(8))
