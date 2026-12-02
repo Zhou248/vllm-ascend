@@ -2302,6 +2302,7 @@ class AscendDeepseekV41LLMForCausalLM(SawtoothModelMixin, nn.Module, DeepseekV41
                     intermediate_tensors,
                     inputs_embeds,
                     lookback_token_ids=lookback_token_ids,
+                    stage=None,
                     **graph_inputs,
                 )
         return self.model(
@@ -2315,6 +2316,7 @@ class AscendDeepseekV41LLMForCausalLM(SawtoothModelMixin, nn.Module, DeepseekV41
             engram_graph_events=engram_graph_events,
             lookback_token_ids=lookback_token_ids,
             engram_mask_ready_event=engram_mask_ready_event,
+            stage=None,
         )
 
     @property
