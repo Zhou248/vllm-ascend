@@ -408,6 +408,8 @@ def _model_stage(start, end, embedding, use_sp, *, num_layers=6):
     model.config = SimpleNamespace(hidden_size=4, engram_layer_ids=())
     model.hc_mult = 4
     model.decoder_replay_layers = None
+    model.decoder_replay_layer_name = None
+    model.stage_replays = {}
     model.has_engram = False
     model.start_layer, model.end_layer = start, end
     model.use_sequence_parallel = use_sp
@@ -620,3 +622,121 @@ def test_sawtooth_v41_revisits_ranks_without_reexecuting_layers(monkeypatch):
             assert carry["pre_mix"].shape == (3, 4)
     torch.testing.assert_close(carry, expected, rtol=0, atol=0)
     assert calls == list(range(8))
+
+
+@pytest.mark.parametrize("lengths", [(8, 8, 12, 12), (6, 12, 14, 8), (5, 7, 7, 21), (10, 11, 9, 10), (10, 10, 10, 10)])
+def test_sawtooth_tail_replay_preserves_source_and_row_identity(runtime, monkeypatch, lengths):
+    from vllm.distributed.sawtooth import StageSpec
+
+    config = _config()
+    config.hidden_size, config.sliding_window = 4, 2
+    embedding = torch.nn.Embedding(8, 4)
+    parts = _partitions(lengths)
+    stages = [StageSpec(i, i % 2, i // 2, a, b, i == 0, i == 3) for i, (a, b) in enumerate(parts)]
+    boundaries = v41_model.sawtooth_cache_boundaries(build_layer_plan(config), stages)
+    ranks = [_model_stage(0, 40, embedding, False, num_layers=40) for _ in range(2)]
+    registries = [{}, {}]
+    caches = [{}, {}]
+    actual_rows = {}
+    producer = next(stage for stage in stages if stage.start_layer <= 20 < stage.end_layer)
+    slots = [13, 3, 6, -1, 2, 11, 17, 27, 4]
+    live_slots = [slot for slot in slots if slot >= 0]
+    group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(v41_model, "get_pp_group", lambda: group)
+    for decoder in ranks:
+        decoder.config = config
+        decoder.stage_states, decoder.stage_transports = {}, {}
+        decoder.aux_hidden_state_layers = (20, 27, 39)
+    for stage in stages:
+        g, rank = stage.group_id, stage.owner_rank
+        model, registry = ranks[rank], registries[rank]
+        shared = v41_model.DeepseekV41SharedAttentionState(**vars(_shared(-77)))
+        model.stage_states[g] = shared
+        settings = SimpleNamespace(
+            parallel_config=SimpleNamespace(pipeline_parallel_size=2, prefill_context_parallel_size=8,
+                                            decode_context_parallel_size=1, use_ubatching=False),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+                                               static_forward_context=registry),
+            cache_config=SimpleNamespace(block_size=4, swa_bounded_replay=True),
+            lora_config=None, speculative_config=None,
+        )
+        edge = v41_model.V41PPCacheHandler(
+            settings, config, "model",
+            boundaries[g-1] if g else v41_model.V41PPBoundaryPlan(0),
+            boundaries[g] if not stage.is_last else v41_model.V41PPBoundaryPlan(40),
+            shared, group_id=g,
+        )
+        model.stage_transports[str(g)] = edge
+        for source in (*edge.incoming.cache_sources, *edge.outgoing.cache_sources):
+            if source not in caches[rank]:
+                caches[rank][source] = _bind_source(registry, edge, source, -77)
+        if stage == producer and 20 not in caches[rank]:
+            caches[rank][20] = _bind_source(registry, edge, 20, -77)
+        replay = replay_mod.make_decoder_replay(model, settings, stage=stage)
+        assert (replay is not None) == (stage.end_layer > 21)
+        if replay is not None:
+            name = f"replay.g{g}"
+            registry[name] = replay
+            model.stage_replays[g] = (name, replay)
+        for index in range(stage.start_layer, stage.end_layer):
+            def forward(pos, hidden, mix, scaling, input_ids=None, *, index=index, rank=rank, shared=shared):
+                n = len(pos)
+                actual_rows.setdefault(index, []).append(pos.tolist())
+                if index == 20:
+                    for plane in caches[rank][20]:
+                        for slot in live_slots:
+                            plane[slot // 4, slot % 4].fill_(slot + offset)
+                    shared.candidates[:n].copy_(pos.view(-1, 1, 1))
+                    shared.candidate_lengths[:n].fill_(2)
+                if index >= 20:
+                    if index in config.index_source_layer_ids:
+                        shared.topk_indices[:n].copy_(shared.candidates[:n, 0, :1] + index)
+                        shared.topk_lengths[:n].copy_(shared.candidate_lengths[:n])
+                    for plane in caches[rank][20]:
+                        for slot in live_slots:
+                            assert (plane[slot // 4, slot % 4] == slot + offset).all()
+                    hidden = hidden + (shared.topk_indices[:n, 0] + shared.topk_lengths[:n, 0])[:, None, None]
+                return hidden + input_ids[:, None, None], mix + 0.25
+            model.layers[index].forward = forward
+
+    def run(rows):
+        actual_rows.clear()
+        payload = None
+        for stage in stages:
+            g, rank = stage.group_id, stage.owner_rank
+            model = ranks[rank]
+            group.is_first_rank, group.is_last_rank = rank == 0, rank == 1
+            edge = model.stage_transports[str(g)]
+            runtime.no_compile_layers = registries[rank]
+            runtime.attn_metadata = {}
+            for source in (*edge.incoming.cache_sources, *edge.outgoing.cache_sources):
+                local = _metadata([1] * len(positions))
+                local.global_metadata = _metadata(slots)
+                for prefix in edge.cache_prefixes(source):
+                    runtime.attn_metadata[prefix] = local
+            if g in model.stage_replays:
+                _, adapter = model.stage_replays[g]
+                adapter.rows = rows
+                adapter.num_actual_rows = len(rows) if rows is not None else len(positions)
+                adapter.num_padded_rows = len(rows)+1 if rows is not None else None
+                adapter.context_factory = nullcontext if rows is not None else None
+            payload = model.forward_sawtooth_stage(stage, ids if g == 0 else None, positions, payload)
+        return payload
+
+    for offset, positions, keep in [(3, [2, 3, 4, 7, 8, 19], [1, 4, 5]), (42, [5, 20], [0, 1])]:
+        positions = torch.tensor(positions)
+        ids = positions % 8
+        rows = torch.tensor(keep)
+        reference, ref_aux = run(None)
+        # Clear the receiver so this pass must deliver this batch's full source again.
+        peer_planes = caches[1-producer.owner_rank].get(20, ())
+        for plane in peer_planes:
+            plane.fill_(-77)
+        trim = len(keep) < len(ids)
+        actual, aux = run(rows if trim else None)
+        assert len(aux) == len(ref_aux) == 3
+        for lhs, rhs in zip([actual, *aux], [reference, *ref_aux]):
+            torch.testing.assert_close(lhs[rows], rhs[rows], rtol=0, atol=0)
+        for index in range(40):
+            expected = positions[rows].tolist() + [0] if trim and index > 20 else positions.tolist()
+            assert actual_rows[index] == [expected]

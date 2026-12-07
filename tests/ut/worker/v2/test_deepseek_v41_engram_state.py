@@ -226,3 +226,51 @@ def test_full_graph_replay_metadata_is_padded_and_inactive_without_replay(monkey
     assert state._replay_start.gpu.shape == (8,)
     assert torch.count_nonzero(state._replay_start.gpu) == 0
     assert captured["model_specific_attn_metadata"] is None
+
+@pytest.mark.parametrize("start,end,dp,active", [(0, 10, 1, True), (10, 20, 1, True), (20, 30, 1, False),
+                                                (30, 40, 1, False), (20, 30, 2, True)])
+def test_sawtooth_engram_producer_uses_group_layers(state, start, end, dp, active):
+    model = EngramModel()
+    model.stage = SimpleNamespace(group_id=2, start_layer=start, end_layer=end)
+    model.model = SimpleNamespace(stage_replays={}, local_engram_layer_ids=(1, 14))
+    model.supports_engram_graph_producer = True
+    state.vllm_config.parallel_config.data_parallel_size = dp
+    group = deepseek_v41.EngramModelState(state.vllm_config, model, None, torch.device("cpu"))
+    assert bool(model._forward_pre_hooks) is active
+    assert (group.lookback_token_ids is not None) is active
+    assert (group._engram_graph_inputs is not None) is active
+    if not active:
+        assert group.prepare_engram_inputs(None, None) == {}
+        assert group.prepare_engram_dummy_inputs(1, 8) == {}
+        assert group.prepare_engram() == {}
+        model.prepare_engram_inputs.assert_not_called()
+
+
+@pytest.mark.parametrize("boundary", [0, 17])
+def test_sawtooth_replay_uses_current_global_slots_without_gather(state, monkeypatch, boundary):
+    batch = SimpleNamespace(num_reqs=1, num_reqs_after_padding=1, is_dummy=False,
+                            is_prefilling_np=np.array([True]), idx_mapping_np=np.array([0]),
+                            query_start_loc=torch.tensor([0, 2]), positions=torch.tensor([17, 18]))
+    slots = torch.tensor([[5, 6]])
+    local_slots = slots.clone()
+    state._sawtooth_stage = SimpleNamespace(group_id=2)
+    state._replay_start_np[0] = boundary
+    state._replay_groups = (128, torch.tensor([0], dtype=torch.int32))
+    manager = Mock(global_batch=batch, global_slot_mappings=slots)
+    state.pcp_manager = manager
+    upload = Mock(wraps=state._global_replay_start.copy_to_gpu)
+    monkeypatch.setattr(state._global_replay_start, "copy_to_gpu", upload)
+    launch = Mock()
+    kernel = Mock()
+    kernel.__getitem__ = Mock(return_value=launch)
+    monkeypatch.setattr(deepseek_v41, "_pad_v2_replayed_slots_kernel", kernel)
+    monkeypatch.setattr(AscendModelState, "prepare_attn", lambda *args, **kwargs: {})
+    state.prepare_attn(batch, CUDAGraphMode.NONE, (), local_slots, [], None)
+    manager.build_attention_context.assert_not_called()
+    assert upload.call_count == launch.call_count == int(boundary > 0)
+    if boundary:
+        assert launch.call_args.args[0] is slots
+        assert launch.call_args.args[5].tolist()[:1] == [boundary]
+        manager.refresh_gathered_slot_mappings.assert_called_once_with(local_slots)
+    else:
+        manager.refresh_gathered_slot_mappings.assert_not_called()

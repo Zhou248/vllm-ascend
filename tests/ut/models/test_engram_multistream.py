@@ -77,8 +77,12 @@ def make_model():
 
 
 @pytest.mark.parametrize("remote", [False, True])
-def test_pp_engram_uses_global_hash_slot_for_the_local_table(runtime, monkeypatch, remote):
+@pytest.mark.parametrize("sawtooth", [False, True])
+def test_pp_engram_uses_global_hash_slot_for_the_local_table(runtime, monkeypatch, remote, sawtooth):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
     model = make_model()
+    model.sawtooth_plan = object() if sawtooth else None
     model.layers[1] = PPMissingLayer()
     buffers = model.prime_engram_v2_graph_inputs(4)
     assert set(buffers["engram_lookups"]) == set(buffers["engram_pending"]) == {2}
@@ -98,12 +102,22 @@ def test_pp_engram_uses_global_hash_slot_for_the_local_table(runtime, monkeypatc
     model.engram_hash.return_value = hashes
     monkeypatch.setattr(model_mod, "gather_engram_hashes", lambda values, **kwargs: values)
     monkeypatch.setattr(model_mod, "engram_dead_mask", lambda values, *args: torch.zeros_like(values, dtype=torch.bool))
-    lookups, mask = model.prepare_engram(
-        torch.tensor([12, 13]),
-        torch.arange(2),
-        lookback_token_ids=torch.zeros((1, 1), dtype=torch.int64),
-        query_start_loc=torch.tensor([0, 2]),
-    )
+    index_ops = []
+
+    class ObserveHashSelection(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.index.Tensor and args[0].data_ptr() == hashes.data_ptr():
+                index_ops.append(func)
+            return func(*args, **(kwargs or {}))
+
+    with ObserveHashSelection():
+        lookups, mask = model.prepare_engram(
+            torch.tensor([12, 13]),
+            torch.arange(2),
+            lookback_token_ids=torch.zeros((1, 1), dtype=torch.int64),
+            query_start_loc=torch.tensor([0, 2]),
+        )
+    assert len(index_ops) == (0 if sawtooth else 1)
     assert set(lookups) == {2}
     torch.testing.assert_close(lookups[2], torch.full((2, 8), 22))
     torch.testing.assert_close(mask, torch.ones(2, dtype=torch.bool))

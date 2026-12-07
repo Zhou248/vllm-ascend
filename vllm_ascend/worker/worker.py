@@ -1114,7 +1114,9 @@ class NPUWorker(GPUWorker):
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
         if self._sawtooth_transport is not None:
-            self._sawtooth_transport.initialize_buffers(self.model_runner.model)
+            self._sawtooth_transport.initialize_buffers(
+                self.model_runner.model, getattr(self.model_runner, "pcp_manager", None)
+            )
             logger.info("Sawtooth transport reserved %.3f GiB", self._sawtooth_transport.reserved_bytes / GiB_bytes)
 
         if self.vllm_config.weight_transfer_config is not None:

@@ -89,6 +89,7 @@ class _ReplicatedCacheMetadataBuilder(AscendDSAV41MetadataBuilder):
 
     def _build_global_metadata(self, common_prefix_len, common, fast_build, kwargs):
         global_kwargs = dict(kwargs)
+        global_kwargs.pop("sawtooth_sas_cache", None)  # Only local Q tiling is reused.
         shared = kwargs.get("common_v41_metadata")
         if shared is not None:
             global_kwargs["common_v41_metadata"] = shared.setdefault("cp_global", {})

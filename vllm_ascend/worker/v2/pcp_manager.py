@@ -33,7 +33,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -74,6 +74,9 @@ class AscendPCPAttentionContext:
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
         default_factory=dict, repr=False, compare=False
     )
+
+    # Exact CPU partition used for this step, in rank-local execution order.
+    replay_segments: list[list[RankSegment]] | None = field(default=None, repr=False, compare=False)
 
     def for_attention_group(self, attn_group: AttentionGroup) -> "AscendPCPAttentionContext":
         """Expose global tables in the same units as this Group's local table."""
@@ -138,6 +141,8 @@ class AscendPCPManager(PCPManager):
     _is_draft_prefill_sharded: bool = False
     # The batch restore_for_sampling handed to sampling and the speculator.
     _sampling_global_batch: InputBatch | None = None
+    retain_prefill_replay_segments = False
+    _replay_segments: list[list[RankSegment]] | None = None
     # Draft input buffers and row count overwritten by staged rank-local
     # draft prefill inputs; the rows are stashed in the _draft_*_stash buffers.
     _staged_draft_inputs: tuple[InputBuffers, int] | None = None
@@ -254,6 +259,20 @@ class AscendPCPManager(PCPManager):
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
     # once all supported vLLM versions provide equivalent behavior.
+    @staticmethod
+    def _cached_single_token_prefills(
+        is_prefilling: np.ndarray, num_new_tokens: np.ndarray, num_computed_prefill_tokens: np.ndarray
+    ) -> np.ndarray:
+        return is_prefilling & (num_new_tokens == 1) & (num_computed_prefill_tokens > 0)
+
+    def get_sawtooth_transport_extent(
+        self, counts: np.ndarray, prefilling: np.ndarray, starts: np.ndarray
+    ) -> int:
+        """Size a non-speculative transfer before this batch is bound to the runner."""
+        if self.is_decode_sharded:
+            prefilling = prefilling & ~self._cached_single_token_prefills(prefilling, counts, starts)
+        return super().get_num_tokens_for_dispatch(counts, prefilling)
+
     def prepare_pcp_batch_req_state(self, batch_state):
         """Classify cached one-token prompt tails as PCP decode work.
 
@@ -269,8 +288,9 @@ class AscendPCPManager(PCPManager):
         num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
         if num_draft_tokens is not None:
             num_new_tokens = num_new_tokens - num_draft_tokens
-        one_token_ext = (num_new_tokens == 1) & (batch_state.num_computed_prefill_tokens_np > 0)
-        prefill_runs_as_decode = batch_state.is_prefilling_np & one_token_ext
+        prefill_runs_as_decode = self._cached_single_token_prefills(
+            batch_state.is_prefilling_np, num_new_tokens, batch_state.num_computed_prefill_tokens_np
+        )
         if not prefill_runs_as_decode.any():
             return batch_state
         decode_graph_eligible = bool((prefill_runs_as_decode | ~batch_state.is_prefilling_np).all())
@@ -370,6 +390,13 @@ class AscendPCPManager(PCPManager):
         return global_batch
 
     @property
+    def global_slot_mappings(self) -> torch.Tensor:
+        """Writable padded slots of the current partition, in global token order."""
+        assert self._global_batch_slot_mappings is not None
+        assert self._global_batch is not None
+        return self._global_batch_slot_mappings[:, : self._global_batch.num_tokens_after_padding]
+
+    @property
     def is_last_pp_rank(self) -> bool:
         """Whether this PCP manager belongs to the last PP stage."""
         return get_pp_group().is_last_rank
@@ -433,6 +460,18 @@ class AscendPCPManager(PCPManager):
             and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and global_batch.num_draft_tokens == 0
         )
+
+    def _build_batch_layout(
+        self, num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens=None
+    ):
+        layout = super()._build_batch_layout(
+            num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
+        )
+        # DCP=1 pure prefills have exactly one owner per global row.
+        self._replay_segments = layout[0] if (
+            self.retain_prefill_replay_segments and self.dcp_world_size == 1 and np.all(is_prefilling)
+        ) else None
+        return layout
 
     def partition_batch(
         self,
@@ -939,6 +978,7 @@ class AscendPCPManager(PCPManager):
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,
             local_token_indices=self._local_gather_idx[: local_batch.num_tokens],
+            replay_segments=self._replay_segments,
             global_block_tables=self._gather_global_block_tables(global_batch, local_batch),
             global_slot_mappings=self._global_batch_slot_mappings[:, : global_batch.num_tokens_after_padding],
             hidden_restore_idx=hidden_restore_idx,

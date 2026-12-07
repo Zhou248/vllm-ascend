@@ -17,13 +17,13 @@ from vllm_ascend.worker.v2 import sawtooth_transport
 from vllm_ascend.worker.v2.sawtooth_transport import RoundLedger, SawtoothTransport
 
 
-def command(plan, batch, round_id, sequence, generation=0):
+def command(plan, batch, round_id, sequence, generation=0, slots=2):
     return SawtoothExecution(
         batch_id=batch,
         round_id=round_id,
         num_rounds=plan.virtual_size,
         command_seq=sequence,
-        slot_id=batch % 2,
+        slot_id=batch % slots,
         slot_generation=generation,
         plan_id=plan.plan_id,
     )
@@ -133,7 +133,7 @@ class Fabric:
         return work
 
 
-def make_transport(plan, rank):
+def make_transport(plan, rank, slots=2):
     transport = SawtoothTransport.__new__(SawtoothTransport)
     transport.device = torch.device("cpu")
     transport.pp = SimpleNamespace(ranks=list(range(plan.pipeline_size)))
@@ -142,9 +142,9 @@ def make_transport(plan, rank):
     transport.size = plan.pipeline_size
     transport.plan = plan
     transport.enable_round_slot_scheduling = False
-    transport.capacity = 2
+    transport.capacity = slots
     transport.max_tokens = 7
-    transport.ledger = RoundLedger(plan.plan_id, plan.virtual_size, 2)
+    transport.ledger = RoundLedger(plan.plan_id, plan.virtual_size, slots)
     transport.groups = {"ordinary": "ordinary", "wrap": "wrap"}
     transport.send_streams = {name: Stream() for name in transport.groups}
     transport.recv_streams = {name: Stream() for name in transport.groups}
@@ -289,7 +289,8 @@ def test_close_releases_full_and_wire_receive_pools(monkeypatch):
 
 @pytest.mark.parametrize("pipeline_size", [2, 3, 4])
 @pytest.mark.parametrize("virtual_size", [2, 3, 4])
-def test_interleaved_wraps_match_fifo_and_preserve_batch_buffers(monkeypatch, pipeline_size, virtual_size):
+@pytest.mark.parametrize("slots", [2, 3])
+def test_interleaved_wraps_match_fifo_and_preserve_batch_buffers(monkeypatch, pipeline_size, virtual_size, slots):
     """A.r0/B.r0/A.r1 must progress, including arbitrary further wraps."""
     stream = Stream()
     monkeypatch.setattr(
@@ -302,15 +303,15 @@ def test_interleaved_wraps_match_fifo_and_preserve_batch_buffers(monkeypatch, pi
     monkeypatch.setattr(torch.distributed, "isend", fabric.isend)
     monkeypatch.setattr(torch.distributed, "irecv", fabric.irecv)
     plan = StagePlan.build(SawtoothConfig(True, virtual_size), pipeline_size * virtual_size, pipeline_size)
-    transports = [make_transport(plan, rank) for rank in range(pipeline_size)]
+    transports = [make_transport(plan, rank, slots) for rank in range(pipeline_size)]
     capacities = [item.reserved_bytes for item in transports]
     results = {}
     sequence = 0
     for generation in range(3):
         for round_id in range(virtual_size):
-            for slot in range(2):
-                batch = generation * 2 + slot
-                cmd = command(plan, batch, round_id, sequence, generation)
+            for slot in range(slots):
+                batch = generation * slots + slot
+                cmd = command(plan, batch, round_id, sequence, generation, slots)
                 sequence += 1
                 count = 7 if slot == 0 else 3
                 scheduler_output = SimpleNamespace(sawtooth_execution=cmd, total_num_scheduled_tokens=count)
@@ -334,14 +335,14 @@ def test_interleaved_wraps_match_fifo_and_preserve_batch_buffers(monkeypatch, pi
                 if round_id == 0:
                     # One wrap recv per executed command, never V-1 per batch.
                     posts = [p for p in fabric.posts if p[0] == "recv" and p[1][0] == "wrap"]
-                    assert len(posts) == generation * 2 * (virtual_size - 1) + slot + 1
+                    assert len(posts) == generation * slots * (virtual_size - 1) + slot + 1
     assert all(not values for values in fabric.send_queues.values())
     assert all(not values for values in fabric.recv_queues.values())
     assert [item.reserved_bytes for item in transports] == capacities
     for batch, result in results.items():
         assert torch.all(result == batch * 100 + pipeline_size * virtual_size)
     for transport in transports:
-        assert len(transport.transfers) <= 2 * (2 * virtual_size)
+        assert len(transport.transfers) <= slots * (2 * virtual_size)
 
 
 def test_sharding_uses_numel_divisibility_and_preserves_unsharded_tensor():
@@ -355,8 +356,8 @@ def test_sharding_uses_numel_divisibility_and_preserves_unsharded_tensor():
     assert transport._wire_tensor(replicated) is replicated
 
 
-@pytest.mark.parametrize("count", [1, 4, 7])
-def test_preallocated_receive_gather_preserves_layout_and_has_no_hot_allocation(monkeypatch, count):
+@pytest.mark.parametrize("count, exceptional", [(1, False), (4, False), (7, False), (7, True), (8, True)])
+def test_receive_gather_storage_and_fences(monkeypatch, count, exceptional):
     stream = Stream()
     monkeypatch.setattr(
         torch, "npu", SimpleNamespace(stream=lambda value: value, current_stream=lambda device: stream), raising=False
@@ -370,7 +371,12 @@ def test_preallocated_receive_gather_preserves_layout_and_has_no_hot_allocation(
             "input_ids": ((tokens,), torch.int32),
         }
     )
-    transport.initialize_buffers(model)
+    if exceptional:
+        transport.max_tokens = 16
+        transport.config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=1), speculative_config=None)
+        transport.initialize_buffers(model, SimpleNamespace(pcp_world_size=8, dcp_world_size=1))
+    else:
+        transport.initialize_buffers(model)
     reserved = transport.reserved_bytes
     targets = {
         torch.float32: torch.arange(count * 8, dtype=torch.float32).reshape(count, 8),
@@ -400,6 +406,8 @@ def test_preallocated_receive_gather_preserves_layout_and_has_no_hot_allocation(
     monkeypatch.setattr(torch.distributed, "irecv", receive)
     monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
     monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: pytest.fail("Hot receive/gather allocated a tensor"))
+    if not exceptional:
+        monkeypatch.setattr(torch.Tensor, "new_empty", lambda *a, **kw: pytest.fail("Unexpected overflow allocation"))
     cmd = command(plan, 0, 0, 0)
     transfer = transport._post_receive(cmd, 0, count, "ordinary")
     incoming = transport._consume(transfer)
@@ -523,8 +531,9 @@ def test_pcp_transport_uses_largest_rank_local_extent(pcp, query, expected, cach
     manager.pcp_world_size = pcp
     manager.dcp_world_size = 1
     manager.vllm_config = SimpleNamespace(
+        speculative_config=None,
         parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=pcp, decode_context_parallel_size=1
+            prefill_context_parallel_size=pcp, decode_context_parallel_size=1, pcp_shard_decode_requests=True
         )
     )
     # Pure prefill uses the inherited DualChunkSwap partition policy.
@@ -612,3 +621,56 @@ def test_pcp8_partition_preserves_all_real_tokens(counts, prefills):
     expected = int(counts.sum())
     assert sum(extents) == expected
     assert max(extents) == manager.get_num_tokens_for_dispatch(counts, prefills)
+
+
+@pytest.mark.parametrize("dcp,spec,rows", [(1, None, 2176), (2, None, 16384), (1, object(), 16384)])
+def test_pcp_transport_reserves_local_rows_for_three_slots(dcp, spec, rows):
+    plan = StagePlan.build(SawtoothConfig(True, 2), 4, 2)
+    transport = make_transport(plan, 0, slots=3)
+    transport.tp = SimpleNamespace(world_size=2)
+    transport.max_tokens = 16384
+    transport.config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=64), speculative_config=spec)
+    manager = SimpleNamespace(pcp_world_size=8, dcp_world_size=dcp)
+    model = SimpleNamespace(get_sawtooth_carry_schema=lambda edge, n: {"x": ((n, 3), torch.float32)})
+    transport.initialize_buffers(model, manager)
+    buffers = [pool["x"] for pool in transport.buffers.values()]
+    assert len(buffers) == 9
+    assert len({t.data_ptr() for t in buffers}) == 9
+    assert all(t.shape == (rows, 3) for t in buffers)
+    assert all(pool["x"].numel() == rows * 3 // 2 for pool in transport.recv_wire_buffers.values())
+
+
+@pytest.mark.parametrize("counts,starts,prompt_lens", [
+    ([16384], [0], [131072]),
+    ([16195] + [3] * 63, [256] * 64, [131072] * 64),
+    ([16321] + [1] * 63, [0] + [128] * 63, [131072] + [128] * 63),
+    ([1, 4097, 1, 7, 1], [127, 0, 128, 1, 0], [128, 5000, 128, 32, 1]),
+    ([1] * 63, [128] * 63, [128] * 63),
+    ([1], [128], [128]),
+])
+def test_pcp_transport_extent_matches_current_partition(counts, starts, prompt_lens):
+    import numpy as np
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+
+    manager = AscendPCPManager.__new__(AscendPCPManager)
+    manager.pcp_world_size, manager.dcp_world_size = 8, 1
+    manager.shard_decode_requests = True
+    manager.vllm_config = SimpleNamespace(speculative_config=None, parallel_config=SimpleNamespace(pcp_shard_decode_requests=True))
+    # A different batch was bound last, possibly with another request count.
+    manager._dispatch_prefill_runs_as_decode_np = np.ones(2, dtype=np.bool_)
+    ids = [str(i) for i in range(len(counts))]
+    output = SimpleNamespace(total_num_scheduled_tokens=sum(counts), num_scheduled_tokens=dict(zip(ids, counts)),
+                             scheduled_new_reqs=[], sawtooth_request_steps={
+                                 rid: SimpleNamespace(token_start=n) for rid, n in zip(ids, starts)})
+    runner = SimpleNamespace(pcp_manager=manager, req_states=SimpleNamespace(
+        req_id_to_index={rid: i for i, rid in enumerate(ids)}, prefill_len=SimpleNamespace(np=prompt_lens)))
+    rows = sawtooth_transport.pcp_transport_num_tokens(output, runner)
+    lengths = np.array(counts)
+    phases = np.array(starts) < prompt_lens
+    state = SimpleNamespace(has_prefill=bool(phases.any()), is_prefilling_np=phases, num_scheduled_tokens=lengths,
+                            num_computed_prefill_tokens_np=np.minimum(starts, prompt_lens))
+    state._replace = lambda **kw: SimpleNamespace(**(vars(state) | kw))
+    state = manager.prepare_pcp_batch_req_state(state)
+    manager.set_dispatch_batch_req_state(state)
+    assert rows == manager.get_num_tokens_for_dispatch(lengths, phases)
+    assert rows <= 2176

@@ -79,12 +79,13 @@ def test_shared_state_resets_sparse_attention_metadata():
     assert state.topk_indices is topk_indices
     assert state.candidates is candidates
 
-def test_sawtooth_transfers_each_remote_kv_source_once(text_config):
+@pytest.mark.parametrize("cuts", [(0, 10, 20, 30, 40), (0, 7, 14, 27, 40), (0, 8, 16, 28, 40)])
+def test_sawtooth_transfers_each_remote_kv_source_once(text_config, cuts):
     from types import SimpleNamespace
     from vllm_ascend.models.deepseek_v41.model import sawtooth_cache_boundaries
 
     topology = build_layer_plan(text_config)
-    ranges = [(0, 10), (10, 20), (20, 30), (30, 40)]
+    ranges = list(zip(cuts, cuts[1:]))
     stages = [SimpleNamespace(group_id=i, owner_rank=i % 2, start_layer=a, end_layer=b)
               for i, (a, b) in enumerate(ranges)]
     edges = sawtooth_cache_boundaries(topology, stages)

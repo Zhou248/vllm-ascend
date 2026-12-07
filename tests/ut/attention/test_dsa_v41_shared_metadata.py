@@ -18,6 +18,52 @@ from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 builders = pcp_builders
 
 
+@pytest.mark.parametrize("plane,op,field", [
+    ("long_kv", "npu_sparse_flash_mla_metadata", "smla_metadata"),
+    ("index_k", "npu_quant_lightning_indexer_v2_metadata", "qli_metadata"),
+])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_sawtooth_prefill_reuses_only_same_chunk_plan(builders, monkeypatch, plane, op, field, deferred):
+    from vllm_ascend.worker.v2.sawtooth_metadata import SawtoothSASCache
+
+    cache = SawtoothSASCache()
+    batch = _batch(2, 0, "prefill")
+    owners = [builders(2, 0, max_seqs=4, specialized=True)[plane] for _ in range(2)]
+    def fake_op(*args, **kwargs):
+        lengths = kwargs["seqused_k"] if "seqused_k" in kwargs else kwargs["seqused_ori_kv"]
+        return torch.full((dsa_v41.V41_METADATA_BUFFER_SIZE,), int(lengths.sum()), dtype=torch.int32)
+
+    op_mock = Mock(side_effect=fake_op)
+    monkeypatch.setattr(torch.ops._C_ascend, op, op_mock, raising=False)
+
+    def run(owner, scope, **overrides):
+        owner.vllm_config.speculative_config = None
+        cfg = owner.vllm_config.model_config.hf_text_config
+        cfg.index_n_heads = cfg.index_head_dim = 2
+        owner._uses_a5_packed_cache = False
+        owner._supports_device_ops = True
+        owner._device_metadata_enabled = deferred
+        common = batch.local.replace(pcp_context=batch.context, pcp_cache_group_idx=1)
+        result = owner.build(
+            0, common, num_actual_reqs=common.num_reqs, common_v41_metadata={},
+            common_v41_batch_metadata={}, sawtooth_sas_cache=scope, **overrides,
+        )
+        for task in owner.take_device_metadata_tasks():
+            task.run()
+        return getattr(result, field)
+
+    first = run(owners[0], cache)
+    expected = first.clone()
+    assert op_mock.call_count == 1
+    first.zero_()  # The first round's workspace can already be overwritten.
+    torch.testing.assert_close(run(owners[1], cache), expected)
+    assert op_mock.call_count == 1
+    torch.testing.assert_close(run(owners[1], SawtoothSASCache()), expected)
+    assert op_mock.call_count == 2
+    torch.testing.assert_close(run(owners[1], cache, v41_smla_override=True), expected)
+    assert op_mock.call_count == 3
+
+
 class TestRoleMetadata:
     @pytest.mark.parametrize("pcp", [False, True])
     @pytest.mark.parametrize("role", ["State", "SWA", "Attention", "Indexer", "FoldedIndex"])

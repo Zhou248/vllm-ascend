@@ -597,6 +597,7 @@ def build_attn_metadata(
                     skip_ring_state_update=skip_ring_state_update,
                     common_v41_metadata=common_v41_metadata,
                     common_v41_batch_metadata=common_v41_batch_metadata,
+                    sawtooth_sas_cache=sawtooth_sas_cache,
                     v41_prefill_override=v41_prefill_override,
                     v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode

@@ -119,17 +119,29 @@ def pcp_transport_num_tokens(output, runner):
     if manager is None or not output.total_num_scheduled_tokens:
         return output.total_num_scheduled_tokens
     new_lengths = {data.req_id: len(data.prefill_token_ids) for data in output.scheduled_new_reqs}
-    counts, prefilling = [], []
+    counts, prefilling, starts = [], [], []
     for rid, count in output.num_scheduled_tokens.items():
         prompt_len = new_lengths.get(rid)
         if prompt_len is None:
             index = runner.req_states.req_id_to_index[rid]
             prompt_len = runner.req_states.prefill_len.np[index]
         counts.append(count)
-        prefilling.append(output.sawtooth_request_steps[rid].token_start < prompt_len)
-    return manager.get_num_tokens_for_dispatch(
-        np.asarray(counts, dtype=np.int32), np.asarray(prefilling, dtype=np.bool_)
-    )
+        start = output.sawtooth_request_steps[rid].token_start
+        starts.append(start)
+        prefilling.append(start < prompt_len)
+    counts = np.asarray(counts, dtype=np.int32)
+    prefilling = np.asarray(prefilling, dtype=np.bool_)
+    if manager.vllm_config.speculative_config is None and manager.dcp_world_size == 1:
+        return manager.get_sawtooth_transport_extent(counts, prefilling, np.asarray(starts))
+    return manager.get_num_tokens_for_dispatch(counts, prefilling)
+
+
+def _transport_view(buffer: torch.Tensor, rows: int) -> torch.Tensor:
+    if rows <= buffer.shape[0]:
+        return buffer[:rows]
+    # An exceptional unpartitioned extent may still fit the global scheduler
+    # budget. The transfer owns this exact-size allocation through its fences.
+    return buffer.new_empty((rows, *buffer.shape[1:]))
 
 
 class SawtoothTransport:
@@ -199,19 +211,26 @@ class SawtoothTransport:
         # Serving commands use stream events and never synchronize the host.
         torch.npu.current_stream(self.device).synchronize()
 
-    def initialize_buffers(self, model: Any) -> None:
+    def initialize_buffers(self, model: Any, pcp_manager=None) -> None:
         """Reserve every continuation's buffers before KV memory profiling."""
         self.schema = model.get_sawtooth_carry_schema
+        rows = self.max_tokens
+        if pcp_manager is not None and pcp_manager.dcp_world_size == 1 and self.config.speculative_config is None:
+            # DualChunkSwap contributes at most 2*ceil(q/(2*P)) rows per
+            # request per rank; a single decode row also fits this bound.
+            # Graph padding is removed before stage output is sent.
+            pcp = pcp_manager.pcp_world_size
+            rows = min(rows, (rows + pcp - 1) // pcp + 2 * self.config.scheduler_config.max_num_seqs)
         for slot in range(self.capacity):
             for round_id in range(self.plan.virtual_size):
                 group_id = round_id * self.size + self.rank
                 for direction, edge in (("recv", group_id - 1), ("send", group_id)):
                     if edge < 0 or edge >= self.plan.num_groups - 1:
                         continue
-                    specs = self.schema(edge, self.max_tokens)
+                    specs = self.schema(edge, rows)
                     buffers = {}
                     for name, (shape, dtype) in specs.items():
-                        if not shape or shape[0] != self.max_tokens:
+                        if not shape or shape[0] != rows:
                             raise ValueError(f"Carry {name} must have a static token-leading shape")
                         buffers[name] = torch.empty(shape, dtype=dtype, device=self.device)
                     self.buffers[slot, round_id, direction] = buffers
@@ -254,7 +273,7 @@ class SawtoothTransport:
                 raise RuntimeError("Transport slot reused before its terminal communication fence")
             if previous.consumer_done is not None:
                 torch.npu.current_stream(self.device).wait_event(previous.consumer_done)
-        values = {name: tensor[:num_tokens] for name, tensor in self.buffers[key].items()}
+        values = {name: _transport_view(tensor, num_tokens) for name, tensor in self.buffers[key].items()}
         return key, values
 
     def _wire_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -270,7 +289,9 @@ class SawtoothTransport:
             wires = {}
             for name, tensor in tensors.items():
                 if self.tp is not None and self.tp.world_size > 1 and tensor.numel() % self.tp.world_size == 0:
-                    wires[name] = self.recv_wire_buffers[key][name][: tensor.numel() // self.tp.world_size]
+                    wires[name] = _transport_view(
+                        self.recv_wire_buffers[key][name], tensor.numel() // self.tp.world_size
+                    )
                 else:
                     wires[name] = tensor
             source = self.size - 1 if channel == "wrap" else self.rank - 1

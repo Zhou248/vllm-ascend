@@ -19,7 +19,7 @@ def setup_manager(monkeypatch, shared=None):
     )
     manager._local_batch = SimpleNamespace(
         idx_mapping=torch.tensor([0]), num_reqs_after_padding=1,
-        is_dummy=False, is_cpp_profile=False, num_tokens=1,
+        is_dummy=False, is_cpp_profile=False, num_tokens=1, num_tokens_after_padding=1,
     )
     manager._local_block_tables = (torch.full((4, 4), -1),)
     manager._local_block_table_ptrs = torch.tensor([1])
@@ -34,6 +34,7 @@ def setup_manager(monkeypatch, shared=None):
     manager._global_batch_slot_mappings = torch.zeros((1, 8))
     manager._hidden_restore_idx = torch.tensor([0, 1])
     manager._local_gather_idx = torch.tensor([0])
+    manager._kernel_block_table_groups = ()
     manager._padded_gather_idx = None
     manager._gathered_kv_write_mask = None
     manager.dcp_world_size = 1
@@ -58,6 +59,11 @@ def test_prepares_both_views_and_consumes_global_once(monkeypatch):
     assert local[0].data_ptr() == m._local_block_tables[0].data_ptr()
     assert local[0].shape == (1, 4)
     assert slots is m.prepare_slot_mappings.return_value
+    # Replay masking reads/writes only global slots. Accessing them must leave
+    # the one-use block-table gather for the attention builder.
+    assert m.global_slot_mappings.shape == (1, 2)
+    m.global_slot_mappings[0, 0] = -1
+    assert m._global_batch_slot_mappings[0, 0].item() == -1
     context = m.build_attention_context(m._local_batch, local, slots)
     assert context.global_block_tables[0].data_ptr() == m._block_tables.input_block_tables[0].data_ptr()
     assert context.global_block_tables[0].shape == (2, 4)
@@ -114,7 +120,7 @@ def test_empty_local_shard_still_prepares_nonempty_global(monkeypatch):
 def test_dummy_context_discards_pending_global(monkeypatch):
     m, _, _ = setup_manager(monkeypatch)
     local, slots = m.prepare_attn(m._local_batch)
-    dummy = SimpleNamespace(is_dummy=True, is_cpp_profile=False,
+    dummy = SimpleNamespace(idx_mapping=torch.tensor([0]), is_dummy=True, is_cpp_profile=False,
                             num_tokens_after_padding=1, num_reqs_after_padding=1, num_reqs=1)
     monkeypatch.setattr(module.AscendPCPManager, 'is_decode_sharded', property(lambda _: False))
     m.pcp_rank = 0

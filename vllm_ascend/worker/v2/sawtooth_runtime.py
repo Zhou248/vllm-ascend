@@ -119,6 +119,10 @@ class SawtoothRunnerRuntime:
                 if getattr(runner, "speculator", None) is not None:
                     view.pcp_manager.set_speculator(runner.speculator)
                 view.model_state.pcp_manager = view.pcp_manager
+                view.pcp_manager.retain_prefill_replay_segments = (
+                    getattr(view.model_state, "decoder_replay_state", None) is not None
+                    and parallel.data_parallel_size == 1
+                )
             manager = SawtoothAclGraphManager(
                 runner.vllm_config,
                 runner.device,
@@ -263,6 +267,11 @@ class SawtoothRunnerRuntime:
                     pcp_manager=pcp_manager,
                     **capture_options,
                 )
+                replay_state = getattr(resource.model_state, "decoder_replay_state", None)
+                replay = getattr(replay_state, "layers", None)
+                capture_compact = getattr(replay, "capture_compact_graphs", None)
+                if capture_compact is not None and self._capture_mem_samples is None:
+                    capture_compact()
 
 
 class SawtoothProfileRuntime(SawtoothRunnerRuntime):
