@@ -97,9 +97,10 @@ def test_metadata_meta_abi(name):
     assert metadata.device.type == "meta"
 
 
+@pytest.mark.parametrize("num_heads", [8, 16, 32, 64])
 @pytest.mark.parametrize("return_lse", [False, True])
-def test_attention_meta_outputs(return_lse):
-    q = torch.empty((7, 64, 512), dtype=torch.bfloat16, device="meta")
+def test_attention_meta_outputs(num_heads, return_lse):
+    q = torch.empty((7, num_heads, 512), dtype=torch.bfloat16, device="meta")
     kv = torch.empty((3, 128, 1, 584), dtype=torch.uint8, device="meta")
     output, lse = ops.mixed_quant_sparse_flash_mla(
         q,
@@ -107,9 +108,9 @@ def test_attention_meta_outputs(return_lse):
         quant_mode=0,
         return_softmax_lse=return_lse,
     )
-    assert output.shape == (7, 64, 512)
+    assert output.shape == (7, num_heads, 512)
     assert output.dtype == torch.bfloat16
-    assert lse.shape == ((1, 7, 64) if return_lse else (0,))
+    assert lse.shape == ((1, 7, num_heads) if return_lse else (0,))
     assert lse.dtype == torch.float32
     assert output.device.type == lse.device.type == "meta"
 
@@ -148,3 +149,61 @@ def test_attention_retires_eager_dsl_stream_uses(monkeypatch, capturing, return_
             ]
         )
     assert calls.mock_calls == expected
+
+
+@pytest.mark.parametrize("num_heads", [8, 16, 32, 64])
+@pytest.mark.parametrize("num_tokens", [1, 7])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_tp_sharded_attention_preserves_sink_softmax(monkeypatch, num_heads, num_tokens, return_lse):
+    """TP heads must agree with unpadded attention, including the sink term."""
+    generator = torch.Generator().manual_seed(42)
+    q = torch.randn((num_tokens, num_heads, 512), generator=generator).bfloat16()
+    kv = torch.randn((11, 512), generator=generator)
+    sinks = torch.randn((num_heads,), generator=generator)
+    scale = 512**-0.5
+
+    def reference(query, sink):
+        scores = torch.einsum("thd,kd->thk", query.float(), kv) * scale
+        sink_scores = sink[None, :, None].expand(query.shape[0], -1, 1)
+        logits = torch.cat((scores, sink_scores), dim=-1)
+        probabilities = logits.softmax(dim=-1)[..., :-1]
+        output = torch.einsum("thk,kd->thd", probabilities, kv).bfloat16()
+        return output, logits.logsumexp(dim=-1).unsqueeze(0)
+
+    def attention(query, *, out, lse, sinks, **kwargs):
+        assert query.shape == (num_tokens, 64, 512)
+        assert sinks.shape == (64,)
+        output, reference_lse = reference(query, sinks)
+        out.copy_(output)
+        if return_lse:
+            lse.copy_(reference_lse)
+
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (attention, None))
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    output, lse = ops._mixed_quant_sparse_flash_mla_impl(
+        q, ori_kv=torch.empty((1, 128, 1, 544)), sinks=sinks, quant_mode=1, return_softmax_lse=return_lse
+    )
+    expected, expected_lse = reference(q, sinks)
+    torch.testing.assert_close(output, expected)
+    assert output.is_contiguous()
+    assert output.view(num_tokens, -1).shape == (num_tokens, num_heads * 512)
+    if return_lse:
+        torch.testing.assert_close(lse, expected_lse)
+        assert lse.is_contiguous()
+    else:
+        assert lse.shape == (0,)
+
+
+def test_tp_sharded_attention_without_sinks(monkeypatch):
+    q = torch.randn((3, 16, 512)).bfloat16()
+
+    def attention(query, *, out, sinks, **kwargs):
+        assert query.shape == (3, 64, 512)
+        assert sinks is None
+        out.copy_(query)
+
+    monkeypatch.setattr(ops, "_get_dsl_ops", lambda _: (attention, None))
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    output, _ = ops._mixed_quant_sparse_flash_mla_impl(q, quant_mode=1)
+    torch.testing.assert_close(output, q)
+    assert output.is_contiguous()

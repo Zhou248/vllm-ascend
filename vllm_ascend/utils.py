@@ -2070,7 +2070,13 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     try:
         rotation_relative_path = quant_description["optional"]["quarot"]["rotation_map"]["global_rotation"]
     except (KeyError, TypeError):
-        if _has_global_rotation_tensor(get_optional_path(target_model_path)):
+        # Native DeepSeek FP8 weights use the original hidden-state basis.
+        # An optional QuaRot file alone does not declare rotated weights.
+        get_quant_name = getattr(quant_config, "get_name", lambda: None)
+        if get_quant_name() == "deepseek_v4_fp8":
+            return None
+        optional_path = get_optional_path(target_model_path)
+        if _has_global_rotation_tensor(optional_path):
             raise ValueError(
                 f"Invalid model weights for {target_model_path}. "
                 "quant_model_description.json is missing optional.quarot.rotation_map.global_rotation."

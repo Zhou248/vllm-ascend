@@ -19,6 +19,10 @@ from importlib import import_module
 import torch
 
 
+# The packaged MQSMLA DSL uses a compile-time query-head dimension.
+_MQSMLA_QUERY_HEADS = 64
+
+
 @cache
 def _get_dsl_ops(name: str):
     """Load matching compute and metadata APIs from the operator package."""
@@ -586,8 +590,18 @@ def _mixed_quant_sparse_flash_mla_impl(
     layout_kv="PA_BBND",
     return_softmax_lse=False,
 ):
-    """Allocate outputs and pass the original inputs to the external DSL."""
+    """Adapt TP-sharded query heads to the packaged DSL's fixed head count."""
     dsl_attention, _ = _get_dsl_ops("mixed_quant_sparse_flash_mla")
+
+    num_heads = q.shape[-2]
+    pad_heads = layout_q == "TND" and q.ndim == 3 and 0 < num_heads < _MQSMLA_QUERY_HEADS
+    if pad_heads:
+        # MLA has one shared KV head and independent query-head softmaxes.
+        # Padding Q and its per-head sinks preserves every real head's result.
+        padding = _MQSMLA_QUERY_HEADS - num_heads
+        q = torch.nn.functional.pad(q, (0, 0, 0, padding))
+        if sinks is not None:
+            sinks = torch.nn.functional.pad(sinks, (0, padding))
 
     attn_out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
     lse_shape: tuple[int, ...]
@@ -638,6 +652,11 @@ def _mixed_quant_sparse_flash_mla_impl(
         stream.wait_event(submitted)
         _erase_stream(q, stream)
         _erase_stream(attn_out, stream)
+    if pad_heads:
+        # The caller flattens heads with view(), so return dense TND storage.
+        attn_out = attn_out[:, :num_heads, :].contiguous()
+        if return_softmax_lse:
+            softmax_lse = softmax_lse[..., :num_heads].contiguous()
     return (attn_out, softmax_lse)
 
 

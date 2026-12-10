@@ -858,6 +858,35 @@ class TestGetRotationPath(TestBase):
             self.assertIn(directory, str(excinfo.exception))
             self.assertIn("optional.quarot.rotation_map.global_rotation", str(excinfo.exception))
 
+    def test_deepseek_v4_fp8_does_not_infer_rotation_from_optional_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            optional_path = Path(directory) / "optional"
+            optional_path.mkdir()
+            rotation_path = optional_path / "quarot.safetensors"
+            save_file({"global_rotation": torch.eye(2)}, rotation_path)
+            vllm_config = SimpleNamespace(
+                quant_config=SimpleNamespace(
+                    quant_description={},
+                    get_name=lambda: "deepseek_v4_fp8",
+                ),
+                model_config=SimpleNamespace(model=directory),
+            )
+
+            self.assertIsNone(get_rotation_path(vllm_config))
+
+    def test_deepseek_v4_fp8_preserves_declared_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            relative_path = "optional/quarot.safetensors"
+            vllm_config = SimpleNamespace(
+                quant_config=SimpleNamespace(
+                    quant_description={"optional": {"quarot": {"rotation_map": {"global_rotation": relative_path}}}},
+                    get_name=lambda: "deepseek_v4_fp8",
+                ),
+                model_config=SimpleNamespace(model=directory),
+            )
+
+            self.assertEqual(get_rotation_path(vllm_config), Path(directory) / relative_path)
+
 
 class TestApplyVllmMapper(TestBase):
     def test_apply_mapper_with_populated_quant_description(self):
