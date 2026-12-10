@@ -20,6 +20,9 @@ class HostSubmitConfig:
     batch_positions: StrictBool = False
     sas_stream_fastpath: StrictBool = False
     packed_inputs: StrictBool = False
+    fused_input_prepare: StrictBool = False
+    fused_draft_prepare: StrictBool = False
+    fused_target_metadata: StrictBool = False
     fused_pcp_block_tables: StrictBool = False
     fused_rope_gather: StrictBool = False
     ced_compact_piecewise: StrictBool = False

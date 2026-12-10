@@ -2004,6 +2004,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             "hidden_states": ((num_tokens, self.hc_mult, self.config.hidden_size), self.sawtooth_dtype),
             "pre_mix": ((num_tokens, self.hc_mult), torch.float32),
             "sawtooth_token_ids": ((num_tokens,), torch.int32),
+            # Native V4.1 exports the input to each selected zero-based layer.
+            # A boundary layer produces its auxiliary state in the next group.
+            **{
+                f"{self.AUX_HIDDEN_STATE_KEY}{index}": ((num_tokens, self.config.hidden_size), self.sawtooth_dtype)
+                for index in range(sum(layer < stage.end_layer for layer in self.aux_hidden_state_layers))
+            },
             **{sp.name: ((num_tokens, *sp.shape), sp.dtype) for sp in specs},
         }
 

@@ -264,6 +264,11 @@ class EngramModelState(AscendModelState):
                     metadata_producer_stream=(
                         self.device_metadata.executor.stream if self.device_metadata is not None else None
                     ),
+                    sas_cache=(
+                        getattr(self, "sawtooth_sas_cache", None)
+                        if not for_capture and cudagraph_mode == CUDAGraphMode.NONE
+                        and self.device_metadata is None else None
+                    ),
                 ),
                 cudagraph_mode,
                 for_capture=for_capture,

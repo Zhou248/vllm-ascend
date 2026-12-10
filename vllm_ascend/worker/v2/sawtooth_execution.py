@@ -75,11 +75,39 @@ def _write_positions(target, indices, values):
     target.index_copy_(0, rows, positions)
 
 
+def _snapshot_spec_positions(runner, steps):
+    indices = [
+        runner.req_states.req_id_to_index[rid]
+        for rid, step in steps.items() if step.async_spec
+    ]
+    if not indices:
+        return None
+    target = runner.req_states.num_computed_tokens.gpu
+    rows = torch.tensor(
+        indices, dtype=torch.int64, pin_memory=target.device.type == "npu"
+    ).to(device=target.device, non_blocking=True)
+    # begin_batch already applies the exact producer on this compute stream.
+    # Copy device counts, never the intentionally absent V4.1 CPU snapshot.
+    return rows, target.index_select(0, rows)
+
+
 def execute_round(runner, output, intermediate):
     execution = output.sawtooth_execution
     if execution.is_first_round:
         _admit(runner, output, execution.batch_id)
     steps = output.sawtooth_request_steps
+    spec_positions = None
+    if steps and any(step.async_spec for step in steps.values()):
+        snapshots = getattr(runner.sawtooth_runtime, "async_spec_positions", None)
+        if snapshots is None:
+            snapshots = runner.sawtooth_runtime.async_spec_positions = {}
+        if execution.is_first_round:
+            snapshots[execution.batch_id] = _snapshot_spec_positions(runner, steps)
+        if execution.batch_id not in snapshots:
+            raise RuntimeError("Async spec continuation lost its device input version")
+        spec_positions = snapshots[execution.batch_id]
+        if execution.is_last_round:
+            snapshots.pop(execution.batch_id)
     if steps is None or set(steps) != set(output.num_scheduled_tokens):
         raise RuntimeError("Sawtooth round has no immutable request input versions")
     overlap = runner.pp_handler.allow_prefill_overlap
@@ -104,6 +132,10 @@ def execute_round(runner, output, intermediate):
             runner.req_states.num_computed_prefill_tokens[index] = min(
                 step.token_start, runner.req_states.prefill_len.np[index]
             )
+            if step.async_spec:
+                # CPU metadata keeps native optimistic bounds; device lengths
+                # come from the exact post-rejection per-batch snapshot below.
+                continue
             if batch_positions:
                 position_rows.append(index)
                 position_values.append(step.token_start)
@@ -115,6 +147,9 @@ def execute_round(runner, output, intermediate):
             position_rows,
             position_values,
         )
+    if spec_positions is not None:
+        rows, positions = spec_positions
+        runner.req_states.num_computed_tokens.gpu.index_copy_(0, rows, positions)
     runner.pp_handler.batch_id = execution.batch_id
     runtime = runner.sawtooth_runtime
     local_tokens = None

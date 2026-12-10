@@ -13,6 +13,23 @@ class SawtoothSASCache:
         self.enable_prefill = enable_prefill
         self.enable_decode = enable_decode
         self.decode_signature = None
+        self.replay_signature = None
+        self.hits = 0
+        self.misses = 0
+
+    def compact_view(self, signature):
+        """Isolate immutable CED layouts from full-token and first-SWA plans.
+
+        Only the CED producer may create this view. The parent is already
+        owned by one admitted request-step snapshot, never by a reusable slot.
+        """
+        view = SawtoothSASCache(
+            enable_prefill=self.enable_prefill, enable_decode=False,
+            stream_fastpath=self._stream_fastpath,
+        )
+        view._entries = self._entries
+        view.replay_signature = signature
+        return view
 
     def for_input(
         self,
@@ -36,13 +53,19 @@ class SawtoothSASCache:
             return None
         if logical_batch.has_prefill:
             return self if self.enable_prefill and not full_graph else None
-        if not self.enable_decode or device_metadata or speculative:
+        if not self.enable_decode or device_metadata:
             return None
         # An empty PCP shard still builds metadata for the global Decode batch.
         num_reqs = logical_batch.num_reqs
-        if not num_reqs or not (logical_batch.num_scheduled_tokens[:num_reqs] == 1).all():
+        widths = logical_batch.num_scheduled_tokens[:num_reqs]
+        if not num_reqs or not (widths > 0).all():
+            return None
+        if not speculative and not (widths == 1).all():
             return None
         self.decode_signature = (
+            bool(speculative),
+            tuple(widths.tolist()),
+            tuple(input_batch.req_ids[: input_batch.num_reqs]),
             tuple(logical_batch.req_ids[:num_reqs]),
             tuple(logical_batch.num_computed_tokens_np[:num_reqs].tolist()),
             logical_batch.num_reqs_after_padding,
@@ -55,6 +78,7 @@ class SawtoothSASCache:
     def get_or_build(self, key: Hashable, build: Callable[[], torch.Tensor]) -> torch.Tensor:
         entry = self._entries.get(key)
         if entry is None:
+            self.misses += 1
             # Never retain a builder's reusable scratch/output buffer.
             value = build().clone()
             event = None
@@ -65,6 +89,7 @@ class SawtoothSASCache:
                 event.record(producer_stream)
             self._entries[key] = value, event, producer_stream
         else:
+            self.hits += 1
             value, event, producer_stream = entry
             if event is not None:
                 stream = torch.npu.current_stream(value.device)

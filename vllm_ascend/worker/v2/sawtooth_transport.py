@@ -215,12 +215,16 @@ class SawtoothTransport:
         """Reserve every continuation's buffers before KV memory profiling."""
         self.schema = model.get_sawtooth_carry_schema
         rows = self.max_tokens
-        if pcp_manager is not None and pcp_manager.dcp_world_size == 1 and self.config.speculative_config is None:
-            # DualChunkSwap contributes at most 2*ceil(q/(2*P)) rows per
-            # request per rank; a single decode row also fits this bound.
-            # Graph padding is removed before stage output is sent.
+        spec = self.config.speculative_config
+        if pcp_manager is not None and pcp_manager.dcp_world_size == 1 and (
+            spec is None or (spec.method == "dspark" and not spec.enable_adaptive_verification)
+        ):
+            # DualChunkSwap assigns at most 2*ceil(q/(2*P)) rows per
+            # prefill request locally. A verification can contribute every
+            # draft position plus its target row to the same PCP rank.
             pcp = pcp_manager.pcp_world_size
-            rows = min(rows, (rows + pcp - 1) // pcp + 2 * self.config.scheduler_config.max_num_seqs)
+            per_request = max(2, 1 + spec.num_speculative_tokens) if spec is not None else 2
+            rows = min(rows, (rows + pcp - 1) // pcp + per_request * self.config.scheduler_config.max_num_seqs)
         for slot in range(self.capacity):
             for round_id in range(self.plan.virtual_size):
                 group_id = round_id * self.size + self.rank

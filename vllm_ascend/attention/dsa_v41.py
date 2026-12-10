@@ -48,11 +48,13 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+from vllm_ascend.host_submit_config import HostSubmitConfig
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.target_metadata_prepare import try_target_slots, try_target_ring
 from vllm_ascend.utils import (
     get_potential_max_tokens,
     npu_stream_switch,
@@ -887,6 +889,12 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self.common_v41_batch_metadata: dict[str, Any] = {}
         self.common_v41_smla_metadata: dict[str, Any] = {}
         self._request_counts_metadata: dict[str, int] = {}
+        additional = getattr(vllm_config, "additional_config", None) or {}
+        host_submit = HostSubmitConfig(**additional.get("ascend_host_submit", {}))
+        self._fused_target_metadata = host_submit.fused_target_metadata and additional.get("sawtooth_pipeline", {}).get("enabled", False)
+        self._fused_rope_gather = host_submit.fused_rope_gather and additional.get("sawtooth_pipeline", {}).get(
+            "enabled", False
+        )
         self._supports_device_ops = getattr(device, "type", "cpu") != "cpu"
         # Allocate both decode and prefill owners before graph capture.
         self._build_query_metadata = build_query_metadata
@@ -1061,21 +1069,32 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         """Reuse only immutable tiling outputs within the same rank and logical chunk."""
         cache = kwargs.get("sawtooth_sas_cache")
         signature = None
-        if (
-            cache is not None
-            and cache.enable_prefill
-            and req.num_prefills > 0
+        replay_signature = getattr(cache, "replay_signature", None)
+        prefill = (
+            req.num_prefills > 0
             and req.num_decodes == 0
             and req.num_actual_reqs == req.num_reqs
+            and not kwargs.get("full_graph_mode")
+        )
+        decode = req.num_prefills == 0 and cache is not None and cache.decode_signature is not None
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        if (
+            cache is not None
+            and ((cache.enable_prefill and prefill) or (cache.enable_decode and decode))
             and req.num_actual_tokens > 0
             and req.causal is True
             and not self._device_metadata_in_graph
-            and not kwargs.get("full_graph_mode")
             and not kwargs.get("v41_prefill_override")
             and not kwargs.get("v41_smla_override")
-            and getattr(self.vllm_config, "speculative_config", None) is None
+            and (
+                spec is None
+                or (
+                    getattr(spec, "method", None) == "dspark"
+                    and not getattr(spec, "enable_adaptive_verification", False)
+                )
+            )
             and req.replay_seq_lens is None
-            and req.ori_topk_length is None
+            and (req.ori_topk_length is None or replay_signature is not None)
             and req.ori_sparse_indices is None
         ):
             offsets, lengths = req.query_start_loc_cpu, req.seq_lens_cpu
@@ -1088,8 +1107,18 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                 and len(lengths) >= req.num_reqs
             ):
                 signature = (
-                    "v41-a3", key, options, req.num_actual_tokens, req.num_input_tokens,
-                    tuple(offsets[: req.num_reqs + 1].tolist()), tuple(lengths[: req.num_reqs].tolist()),
+                    "v41-a3",
+                    replay_signature,
+                    key,
+                    options,
+                    req.num_actual_tokens,
+                    req.num_input_tokens,
+                    cache.decode_signature if decode else None,
+                    req.num_actual_reqs,
+                    req.num_reqs,
+                    bool(kwargs.get("full_graph_mode")),
+                    tuple(offsets[: req.num_reqs + 1].tolist()),
+                    tuple(lengths[: req.num_reqs].tolist()),
                 )
 
         def build():
@@ -1251,6 +1280,21 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         coordinates_output=self._slot_mapping_2d[: req.num_input_tokens],
                         flat_output=self._flat_slot_mapping[: req.num_input_tokens],
                     )
+                elif (
+                    getattr(self, "_fused_target_metadata", False)
+                    and try_target_slots(
+                        active_slots, req.positions, common.query_start_loc,
+                        self._slot_mapping_2d[: req.num_input_tokens],
+                        self._flat_slot_mapping[: req.num_input_tokens],
+                        actual=req.num_actual_reqs, tokens=req.num_actual_tokens,
+                        ratio=req.compress_ratio if compressed else 1,
+                        block_size=req.storage_block_size,
+                        c2=compressed and req.compress_ratio == 2,
+                        skip=kwargs.get("skip_ring_state_update", False),
+                    )
+                ):
+                    prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
+                    prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
                 else:
                     if compressed and req.compress_ratio != 1:
                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
@@ -1313,7 +1357,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             if rope is None:
                 rope = self.common_v41_batch_metadata.get("rope")
             if rope is None:
-                rope = get_cos_and_sin_dsa(req.positions, use_cache=(req.num_prefills == 0 or full_graph_mode))
+                rope = get_cos_and_sin_dsa(
+                    req.positions,
+                    use_cache=(req.num_prefills == 0 or full_graph_mode),
+                    use_fused_gather=self._fused_rope_gather,
+                )
                 self.common_v41_batch_metadata["rope"] = rope
             req.cos, req.sin = rope
 
@@ -1493,32 +1541,46 @@ class AscendDSAV41StateMetadataBuilder(AscendDSAV41MetadataBuilder):
                         sin_output=self._c2_source_sin[: req.num_input_tokens],
                     )
                     return
-                starts = common.query_start_loc[: req.num_reqs].int()
-                ends = common.query_start_loc[1 : req.num_reqs + 1].int()
-                query_lens = ends - starts
-                live = torch.arange(req.num_reqs, device=starts.device) < req.num_actual_reqs
-                used = (ends.clamp_max(req.num_actual_tokens) - starts).clamp_min(0)
-                used = torch.where(live, used, 0)
-                if skip_ring_update:
-                    used = torch.zeros_like(used)
-                ring_meta[0].copy_((req.seq_lens - query_lens).clamp_min(0))
-                ring_meta[1].copy_(used)
-                ring_meta[2].copy_(starts)
-                ring_meta[3].copy_(starts)
-                ring_meta[4].copy_(torch.where(used > 0, common.block_table_tensor[: req.num_reqs, 0], 0))
-                valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
-                valid = torch.arange(req.num_input_tokens, device=input_positions.device) < valid_end
-                complete = (input_positions.remainder(2) == 1) & valid
-                if skip_ring_update:
-                    complete = torch.zeros_like(complete)
-                self._c2_complete_mask[: req.num_input_tokens].copy_(complete)
-                self._c2_source_positions[: req.num_input_tokens].copy_(
-                    torch.where(
-                        complete,
-                        input_positions - 1,
-                        torch.zeros_like(input_positions),
+                fused_ring = (
+                    not self._uses_a5_packed_cache
+                    and getattr(self, "_fused_target_metadata", False)
+                    and try_target_ring(
+                        common.query_start_loc, req.seq_lens, input_positions,
+                        common.block_table_tensor, ring_meta,
+                        self._c2_complete_mask[: req.num_input_tokens],
+                        self._c2_source_positions[: req.num_input_tokens],
+                        num_reqs=req.num_reqs, num_tokens=req.num_input_tokens,
+                        actual=req.num_actual_reqs, tokens=req.num_actual_tokens,
+                        skip=skip_ring_update,
                     )
                 )
+                if not fused_ring:
+                    starts = common.query_start_loc[: req.num_reqs].int()
+                    ends = common.query_start_loc[1 : req.num_reqs + 1].int()
+                    query_lens = ends - starts
+                    live = torch.arange(req.num_reqs, device=starts.device) < req.num_actual_reqs
+                    used = (ends.clamp_max(req.num_actual_tokens) - starts).clamp_min(0)
+                    used = torch.where(live, used, 0)
+                    if skip_ring_update:
+                        used = torch.zeros_like(used)
+                    ring_meta[0].copy_((req.seq_lens - query_lens).clamp_min(0))
+                    ring_meta[1].copy_(used)
+                    ring_meta[2].copy_(starts)
+                    ring_meta[3].copy_(starts)
+                    ring_meta[4].copy_(torch.where(used > 0, common.block_table_tensor[: req.num_reqs, 0], 0))
+                    valid_end = common.query_start_loc[req.num_actual_reqs].clamp_max(req.num_actual_tokens)
+                    valid = torch.arange(req.num_input_tokens, device=input_positions.device) < valid_end
+                    complete = (input_positions.remainder(2) == 1) & valid
+                    if skip_ring_update:
+                        complete = torch.zeros_like(complete)
+                    self._c2_complete_mask[: req.num_input_tokens].copy_(complete)
+                    self._c2_source_positions[: req.num_input_tokens].copy_(
+                        torch.where(
+                            complete,
+                            input_positions - 1,
+                            torch.zeros_like(input_positions),
+                        )
+                    )
                 if full_source_cos is not None and full_source_sin is not None:
                     gather_idx = (
                         self._c2_source_positions[: req.num_input_tokens]

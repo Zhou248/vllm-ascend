@@ -44,6 +44,7 @@ class DecoderReplayInputs:
     encoder_replay_start: torch.Tensor
     pcp_context: "AscendPCPAttentionContext | None" = None
     metadata_producer_stream: torch.npu.Stream | None = None
+    sas_cache: Any = None
 
 
 @dataclass(frozen=True)
@@ -477,6 +478,24 @@ class DecoderReplayState:
         seq_lens_cpu = torch.from_numpy(batch.seq_lens_np[:num_reqs])
         is_prefilling = torch.from_numpy(batch.is_prefilling_np[:num_reqs])
         max_query_len = max(int(np.diff(offsets).max(initial=0)), batch.max_query_len or 0)
+        cache = inputs.sas_cache
+        compact_cache = None
+        if (
+            cache is not None and cache.enable_prefill
+            and num_reqs > 0 and bool(batch.is_prefilling_np[:num_reqs].all())
+            and not batch.is_dummy
+        ):
+            # No device reads and no pointer-based identity: the parent cache
+            # owns exact per-request input versions. Tail and first-SWA floors
+            # are separately namespaced even if all shapes happen to agree.
+            compact_cache = cache.compact_view((
+                "ced-tail", self.layers.window,
+                tuple(batch.req_ids[:num_reqs]),
+                tuple(int(x) for x in offsets),
+                tuple(int(x) for x in batch.seq_lens_np[:num_reqs]),
+                self.num_actual_tokens, self.num_tokens,
+                bool(self.replay_pcp_context is not None),
+            ))
         for group_id, layer_names, builder in self.builders:
             common = AscendCommonAttentionMetadata(
                 query_start_loc=self.offsets[: num_reqs + 1],
@@ -505,6 +524,7 @@ class DecoderReplayState:
                 common_v41_metadata=group_shared.setdefault(group_id, {}),
                 rope_views=rope,
                 smla_plan_ratios=self.layers.smla_plan_ratios,
+                sawtooth_sas_cache=compact_cache,
             )
             build_tasks = builder.take_device_metadata_tasks()
             if tasks is None:
@@ -530,6 +550,10 @@ class DecoderReplayState:
                         common_v41_metadata={},
                         rope_views=rope,
                         smla_plan_ratios=self.layers.first_swa_plan_ratios,
+                        sawtooth_sas_cache=(
+                            cache.compact_view(("ced-first-swa", compact_cache.replay_signature))
+                            if compact_cache is not None else None
+                        ),
                     )
                     build_tasks = first_builder.take_device_metadata_tasks()
                     if tasks is None:

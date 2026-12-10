@@ -142,7 +142,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             raise ValueError(f"Unsupported Engram storage dtype: {storage_dtype}")
         self.scale_dtype = torch.uint8 if storage_dtype == torch.float8_e4m3fn else torch.float32
         self.cpu_offload = cpu_offload
-        self.local_vmm = local_vmm
+        self.local_vmm = local_vmm and checkpoint_layer_id != 14
         if local_vmm and (not cpu_offload or not dp_shared_memory or storage_dtype != torch.int8):
             raise ValueError("Local Engram VMM requires shared CPU offload with INT8/FP32 storage")
         self.layer_hash_index = layer_hash_index
