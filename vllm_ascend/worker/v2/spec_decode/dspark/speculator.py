@@ -15,7 +15,9 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
+import logging
 from collections.abc import Mapping, Sequence
+from copy import copy
 from typing import Any, cast
 
 import numpy as np
@@ -81,6 +83,69 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self.use_flashmla: bool = False
         self.use_a3_mla_sink: bool = False
         self._init_dcp()
+
+    def capture(self) -> None:
+        saw = self.vllm_config.additional_config.get("sawtooth_pipeline", {})
+        if saw.get("enabled") and saw.get("enable_dspark_draft_graph"):
+            if not hasattr(self, "_sawtooth_graph_runner"):
+                raise RuntimeError("DSpark graph inputs must be bound before capture")
+            if not self.query_cudagraph_manager.needs_capture():
+                raise RuntimeError("DSpark draft backend did not enable graph capture")
+        super().capture()
+        if hasattr(self, "_sawtooth_graph_runner"):
+            logging.getLogger(__name__).info(
+                "Sawtooth DSpark draft graphs captured: %d", len(self.query_cudagraph_manager.graphs)
+            )
+
+    def bind_sawtooth_graph_inputs(self, terminal, runner) -> None:
+        """Bind once before capture; stage each logical batch into fixed storage."""
+        if self.speculative_config.enforce_eager or not terminal.stage.is_last:
+            raise RuntimeError("Invalid terminal DSpark graph binding")
+        manager = self.query_cudagraph_manager
+        if manager.graphs:
+            raise RuntimeError("Cannot rebind captured DSpark input addresses")
+        inputs = copy(terminal.input_buffers)
+        inputs.query_start_loc = torch.zeros_like(terminal.input_buffers.query_start_loc)
+        self.target_input_buffers = inputs
+        self.target_attn_groups = terminal.view.attn_groups
+        self.model_state = terminal.model_state
+        self.pcp_manager = getattr(terminal.view, "pcp_manager", None)
+        self._sawtooth_graph_runner = runner
+        self._sawtooth_graph_terminal_state = terminal.model_state
+        self._sawtooth_graph_query_storage = inputs.query_start_loc
+
+    def _prepare_graph_replay(
+        self, input_batch, num_graph_reqs, last_hidden_states,
+        aux_hidden_states, num_rejected, dummy_run,
+    ) -> None:
+        runner = getattr(self, "_sawtooth_graph_runner", None)
+        if runner is not None:
+            if runner.model_state is not self._sawtooth_graph_terminal_state:
+                raise RuntimeError("DSpark replay outside the final virtual stage")
+            starts = self._sawtooth_graph_query_storage
+            if self.target_input_buffers.query_start_loc is not starts:
+                raise RuntimeError("DSpark captured query storage was replaced")
+            if not 0 < input_batch.num_reqs <= num_graph_reqs < starts.numel():
+                raise ValueError("DSpark graph request capacity mismatch")
+            # These writes and replay use the same compute stream. No D2H read,
+            # transport-slot alias, or host replacement of captured storage.
+            count = getattr(self, "_sawtooth_graph_replays", 0) + 1
+            self._sawtooth_graph_replays = count
+            if count == 1 or count % 256 == 0:
+                logging.getLogger(__name__).info(
+                    "Sawtooth DSpark draft replay=%d requests=%d graph_requests=%d",
+                    count, input_batch.num_reqs, num_graph_reqs,
+                )
+            starts.fill_(input_batch.num_tokens)
+            starts[: input_batch.num_reqs + 1].copy_(
+                input_batch.query_start_loc[: input_batch.num_reqs + 1]
+            )
+            if self._num_rejected is not None:
+                self._num_rejected[input_batch.num_reqs:num_graph_reqs].zero_()
+        return super()._prepare_graph_replay(
+            input_batch, num_graph_reqs, last_hidden_states,
+            aux_hidden_states, num_rejected, dummy_run,
+        )
 
     def _init_dcp(self) -> None:
         self.use_dcp = self.attn_vllm_config.parallel_config.decode_context_parallel_size > 1
@@ -510,3 +575,4 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 num_speculative_tokens=num_speculative_tokens,
             )
         return draft_tokens
+

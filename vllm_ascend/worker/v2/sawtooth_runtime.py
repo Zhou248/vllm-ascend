@@ -273,6 +273,20 @@ class SawtoothRunnerRuntime:
                 if capture_compact is not None and self._capture_mem_samples is None:
                     capture_compact()
 
+        # Upstream captures the draft immediately after this facade returns.
+        # Keep its state bound to the terminal virtual stage, not the physical
+        # runner view restored by activate(). Target and draft graph identities
+        # and scratch buffers remain separate.
+        if self.plan.config.enable_dspark_draft_graph:
+            terminal = self.stages[self.plan.virtual_size - 1]
+            speculator = self.runner.speculator
+            if terminal.stage.is_last:
+                if speculator is None or not hasattr(speculator, "bind_sawtooth_graph_inputs"):
+                    raise RuntimeError("Missing DSpark terminal-stage graph adapter")
+                speculator.bind_sawtooth_graph_inputs(terminal, self.runner)
+            elif speculator is not None:
+                raise RuntimeError("Draft graph must be owned by the final PP stage")
+
 
 class SawtoothProfileRuntime(SawtoothRunnerRuntime):
     """Pre-KV stage resources, reused by the executable runtime after profiling.
@@ -314,3 +328,4 @@ class SawtoothProfileRuntime(SawtoothRunnerRuntime):
 def create_profile_runtime(runner):
     """Call after load_model, before profile_run, to reserve all stage buffers."""
     return SawtoothProfileRuntime(runner)
+
