@@ -482,6 +482,13 @@ def select_moe_comm_method(
     if not is_moe:
         return None
 
+    # Choose before TP slicing. The same admission check filters FULL descriptors.
+    offload = getattr(get_ascend_config(), "expert_offload_config", None)
+    if not is_draft_model and offload is not None and offload.enabled and offload.host_storage.mode == "global_sharded":
+        from vllm_ascend.distributed.expert_transfer.expert_offload_utils import use_mc2
+
+        return MoECommType.MC2 if use_mc2(num_tokens) else MoECommType.ALLTOALL
+
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
     lora_config = getattr(vllm_config, "lora_config", None)

@@ -885,13 +885,15 @@ class NPUModelRunner(GPUModelRunner):
         # DCP>1 retains full capacity and the original coordination policy.
         # TODO: Merge the requires_lmhead_dp_sync interface into
         # should_skip_allreduce_across_dp_group in a future refactor.
-        skip_dp_metadata_sync = should_skip_allreduce_across_dp_group(self.vllm_config) and not requires_lmhead_dp_sync(
-            self.vllm_config
+        skip_dp_metadata_sync = (
+            should_skip_allreduce_across_dp_group(self.vllm_config)
+            and not requires_lmhead_dp_sync(self.vllm_config)
+            and not expert_offload.requires_dp_sync(self.ascend_config)
         )
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True
-        with dp_coordination_context:
+        with dp_coordination_context, expert_offload.forward_scope(expert_offload.get_manager(self.model)):
             d2h_retire(self, getattr(scheduler_output, "preempted_req_ids", None))
             try:
                 output = super().execute_model(
