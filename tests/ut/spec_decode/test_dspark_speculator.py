@@ -89,6 +89,26 @@ def test_registered_draft_class_declares_capabilities(architecture, monkeypatch)
         assert draft_cls is AscendQwen3DSparkForCausalLM
 
 
+@pytest.mark.parametrize("global_sharded", [True, False])
+def test_dspark_draft_routing_scoped_to_native_forward(monkeypatch, global_sharded):
+    from vllm_ascend.ascend_forward_context import get_mrv2_draft_routing_config
+
+    spec = _spec(_vllm_config(quarot=False), _gqa_config())
+    mode = "global_sharded" if global_sharded else "local"
+    offload = SimpleNamespace(enabled=True, host_storage=SimpleNamespace(mode=mode))
+    monkeypatch.setattr(dspark_module, "get_ascend_config", lambda: SimpleNamespace(expert_offload_config=offload))
+
+    def run_model(self, num_tokens):
+        assert num_tokens == 5
+        assert get_mrv2_draft_routing_config() is (spec.vllm_config if global_sharded else None)
+        raise RuntimeError("draft failed")
+
+    monkeypatch.setattr(DSparkSpeculator, "_run_model", run_model)
+    with pytest.raises(RuntimeError, match="draft failed"):
+        spec._run_model(5)
+    assert get_mrv2_draft_routing_config() is None
+
+
 def test_draft_without_hook_preserves_target_capture(monkeypatch):
     config = SimpleNamespace(architectures=["DSparkDraftModel"])
     target = _target()

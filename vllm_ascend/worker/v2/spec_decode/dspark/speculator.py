@@ -32,6 +32,8 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.core.kv_cache_compat import get_group_layout
@@ -153,6 +155,16 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             return original(padded)[:num_logits]
 
         model.compute_draft_logits = aligned
+
+    def _run_model(self, *args, **kwargs) -> torch.Tensor:
+        # MRV2 passes the target config to set_forward_context. The resident
+        # draft must select communication for its own K rows and native experts,
+        # independently of the offloaded target's K+1 verification rows.
+        offload = get_ascend_config().expert_offload_config
+        if offload.enabled and offload.host_storage.mode == "global_sharded":
+            with mrv2_draft_routing_context(self.vllm_config):
+                return super()._run_model(*args, **kwargs)
+        return super()._run_model(*args, **kwargs)
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:

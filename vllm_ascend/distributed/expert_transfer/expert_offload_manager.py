@@ -736,6 +736,7 @@ class ExpertOffloadManager:
         self.eager_coordinator = None
         self.eager_batch = None
         self.tp_size = 1
+        self.tp_verify_width: int | None = None
         self.capturing_decode = False
 
     @property
@@ -767,16 +768,25 @@ class ExpertOffloadManager:
             # Both real and dummy forwards pass this hook before input staging.
             # Capture preparation may explicitly enable the pool again.
             pool.active = False
+        width = self.tp_verify_width
+        if pool is not None:
+            width = pool.num_speculative_tokens + 1
         self.verify_graph_eligible = (
-            pool is None
+            width is None
             or batch_state is None
-            or self._verify_graph_eligible(batch_state, num_speculative_tokens=pool.num_speculative_tokens)
+            or self._verify_graph_eligible(batch_state, num_speculative_tokens=width - 1)
         )
 
     def can_dispatch_graph(self, uniform_token_count: int | None) -> bool:
         if self.tp_size > 1:
             batch = self.eager_batch
-            return uniform_token_count == 1 and batch is not None and not batch.has_prefill and not batch.is_dummy
+            if batch is None or batch.has_prefill or batch.is_dummy:
+                return False
+            return uniform_token_count == 1 or (
+                self.tp_verify_width is not None
+                and uniform_token_count == self.tp_verify_width
+                and self.verify_graph_eligible
+            )
         return self.dspark_expert_pool is None or uniform_token_count in (None, 1) or self.verify_graph_eligible
 
     def dispatch_graph(
@@ -880,7 +890,13 @@ class ExpertOffloadManager:
     def _supports_graph_descriptor(self, desc) -> bool:
         """Bound distinct routes by the padded size, including dummy/padding rows."""
         if self.tp_size > 1:
-            return desc.uniform_token_count == 1 and self._fits_mc2(desc.num_tokens)
+            width = desc.uniform_token_count
+            return (
+                width is not None
+                and width in (1, self.tp_verify_width)
+                and desc.num_tokens % width == 0
+                and self._fits_mc2(desc.num_tokens)
+            )
         return (
             bool(self.bindings)
             and desc.uniform_token_count is not None
@@ -1033,6 +1049,11 @@ def initialize_expert_offload(runner: NPUModelRunner) -> None:
     memory_allocated_before = torch.npu.memory_allocated(runner.device)
     expert_offload_manager.initialize(runner.model)
     if expert_offload_manager.tp_size > 1:
+        # Global TP validation permits only fixed-width DSpark. Only the
+        # target verifies the anchor plus K drafts. Draft experts stay native.
+        spec = runner.speculative_config
+        if spec is not None:
+            expert_offload_manager.tp_verify_width = spec.num_speculative_tokens + 1
         # MC2 reads the current vLLM config in its dispatcher constructor.
         # Build before warmup, outside graph capture and the first eager step.
         from vllm.config import set_current_vllm_config

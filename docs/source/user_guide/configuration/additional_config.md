@@ -98,7 +98,7 @@ required. Other distributed runtime combinations remain guarded.
 | `enabled` | bool | `false` | Enable expert-weight offload. |
 | `num_device_experts` | int or null | `null` | Required when enabled; a positive number of resident slots **per layer per EP worker**. It is never a global capacity. In the runnable single-worker path, `top_k <= num_device_experts < num_experts`. |
 | `host_storage` | object | `{"mode":"local"}` | Typed canonical Host ownership configuration. Unknown nested keys are rejected. |
-| `host_storage.mode` | `"local"` or `"global_sharded"` | `"local"` | `local` keeps existing single-worker ownership. `global_sharded` defines one fixed canonical owner shard per EP worker, requires enabled offload, explicit EP and uniform linear placement; supports TP>1/DP1 or TP1/DP>1 eager in one container. |
+| `host_storage.mode` | `"local"` or `"global_sharded"` | `"local"` | `local` keeps existing single-worker ownership. `global_sharded` defines one fixed canonical owner shard per EP worker, requires enabled offload, explicit EP and uniform linear placement; supports TP>1/DP1 (eager or FULL decode) or TP1/DP>1 (eager) in one container. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 
@@ -121,7 +121,7 @@ by the distributed runtime before inference.
 | ---- | ---- | ---- |
 | `local` | TP=DP=1, EP disabled | Existing single-worker runtime |
 | `global_sharded` | TP=1, DP>1, EP enabled | Single-container eager runtime; checkpoint-specific hardware acceptance required |
-| `global_sharded` | TP>1, DP=1, EP enabled | Single-container eager runtime; checkpoint-specific hardware acceptance required |
+| `global_sharded` | TP>1, DP=1, EP enabled | Eager or FULL decode with optional checkpoint-native DeepSeek V4/V4.1 DSpark |
 | `global_sharded` | TP=DP=1, EP enabled | Rejected; use `local` with EP disabled for single-worker offload |
 | Either | TP>1 and DP>1 together, or PP/PCP/DCP>1 | Rejected |
 
@@ -154,8 +154,21 @@ The distributed topology contract can be inspected in unit tests using:
 
 For TP>1/DP1 or TP1/DP>1 in one container, combine this object with
 `--enforce-eager --enable-expert-parallel` and `"enable_fused_mc2": 0` in the
-same additional-config object. Global graph execution and speculative decoding
-remain rejected. See the [eager runtime and accuracy driver](../../developer_guide/Design_Documents/expert_offload_eager.md).
+same additional-config object. DP-only runs require eager execution without speculative decoding.
+
+For TP=EP=2 and DP=1 with a DeepSeek V4.1 checkpoint that drafts five tokens,
+add the following option. Keep the draft TP equal to the target TP.
+
+```bash
+--speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_tensor_parallel_size":2,"enforce_eager":true,"enable_adaptive_verification":false}'
+```
+
+Only target experts are offloaded. Reserve device memory for the native draft
+experts. Drafting runs eagerly with fixed verification. For target FULL decode,
+replace the top-level `--enforce-eager` with
+`--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
+See the [runtime and accuracy driver](../../developer_guide/Design_Documents/expert_offload_eager.md).
+
 There is no separate `enable_multi_card`, EP-size override, or global-capacity switch.
 Transport/backing/graph backend keys from the source branch remain unsupported
 and are rejected rather than silently ignored. Graph execution still uses the
@@ -168,7 +181,7 @@ The [Host ownership and NPU residency design](../../developer_guide/Design_Docum
 describes native byte sources, owner pools, provider validation and CPU tests.
 This storage separation adds no additional-config keys or environment variables.
 
-The optional DSpark expert pool is a **lossy optimization**: restricting expert
+The optional single-worker DSpark expert pool is a **lossy optimization**: restricting expert
 choices can change generated text and model accuracy. Both routing fields must be
 set to enable it; omitting both, or setting both to `null`, keeps native routing.
 Setting only one field, setting them with offload disabled, or enabling the pool

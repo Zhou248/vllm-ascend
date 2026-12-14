@@ -28,7 +28,7 @@ test override. Production checkpoint acceptance and performance measurements
 remain separate work.
 
 The single-worker local path and its existing graph hooks remain available.
-DP-only graphs, global speculative decoding, DSpark pools, fault tolerance,
+DP-only graphs and speculation, distributed DSpark expert pools, fault tolerance,
 combined TP>1/DP>1 and cross-container/node execution
 are rejected. EPLB, elastic EP, SP, biased/fused shared experts and the existing
 offload configuration conflicts remain unsupported.
@@ -100,6 +100,20 @@ Set TP>1 with DP=1, or TP=1 with DP>1, using the existing upstream flags. Adjust
 checkpoint's expert count and top-k. The two shared owner-pool buffers contain
 `E/P` experts each and are reused across compatible layers; account for both
 buffers and per-layer resident weights in the NPU memory budget.
+
+## TP-only DSpark
+
+For DeepSeek V4 and V4.1 use the same checkpoint and TP size for the target
+and draft. See the [TP2 example](../../user_guide/configuration/additional_config.md#expert_offload_config).
+The draft retains its own native weights and communication policy. Its eager
+forward does not contribute to the target's expert cache history.
+
+With five draft tokens, a full target verification has six rows per request
+including the anchor. A graph padded to two requests needs room for up to
+`2 * 6 * 6 = 72` routes at top-k 6. This fits 42 slots per rank on TP2 if the
+standard MC2 token limit also admits 12 rows. Three requests need up to 108
+routes and use eager AllToAll. Incomplete or mixed verification batches skip
+the verification graph. Ordinary one-token decode remains eligible.
 
 ## TP-only FULL decode
 

@@ -179,6 +179,44 @@ def _verify_tp_graph_rounds(binding, layer, manager, runtime, rank, size):
         _verify_native_rows(binding, view, binding.slot_to_expert)
 
 
+def _verify_tp2_dspark(expert_factory, manager_factory, kind, rank):
+    # K=5 plus the anchor. One request can replay the two-request graph,
+    # leaving rank 1 entirely padded while both ranks still load experts.
+    layer, _ = expert_factory(kind, experts=96, top_k=6, slots=42, ep_size=2, ep_rank=rank)
+    manager = manager_factory(layer)
+    manager.tp_verify_width = 6
+    binding = layer._expert_offload_binding
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    control = ExpertOffloadControl(dist.group.WORLD)
+    runtime = EagerExpertCoordinator.bootstrap([binding], control)
+    manager.eager_coordinator = runtime
+    observed = 0
+    try:
+        for step, (real, padded, graph) in enumerate(((6, 6, False), (6, 12, True), (12, 12, True), (6, 6, False))):
+            rows = padded // 2
+            active = (rank * rows + torch.arange(rows)) < real
+            logical = (torch.arange(rows * 6).view(rows, 6) + rank * rows * 6 + step * 19) % 96
+            logical[~active] = -999
+            weights = torch.full((rows, 6), 1 / 6)
+            manager.prepare_cache_observation(real, has_prefill=False)
+            manager.prepare_eager_batch(num_tokens=real, has_prefill=False, is_dummy=False)
+            if graph:
+                view, ids, scores, _ = binding.prepare_tp_graph(layer, logical, weights)
+            else:
+                view, ids, scores, _ = binding.prepare(layer, logical, weights, use_mc2=True)
+            observed += real
+            assert binding.lrc.layer_step(0) == observed
+            assert torch.equal(view.ascend_mc2_mask, active)
+            mapping = torch.tensor(runtime.previous[binding.layer_name].log2phy)
+            assert torch.equal(ids[active], mapping[logical[active]])
+            assert torch.all(ids[~active] == 0)
+            assert torch.all(scores[~active] == 0)
+            torch.testing.assert_close(scores[active], weights[active])
+            _verify_native_rows(binding, view, binding.slot_to_expert)
+    finally:
+        manager.shutdown()
+
+
 def _verify_failed_round(binding, layer, manager, runtime, rank, size, use_dp):
     old_slots = binding.slot_to_expert
     old_global = runtime.previous[binding.layer_name]
@@ -239,6 +277,8 @@ def test_eager_ep_real_processes(expert_factory, manager_factory, native_runtime
             manager.shutdown()
             manager = None
             assert all(shard.fd is None and shard.region is None for shard in shards)
+            if size == 2 and not use_dp:
+                _verify_tp2_dspark(expert_factory, manager_factory, kind, rank)
             queue.put((rank, None))
         except BaseException:
             queue.put((rank, traceback.format_exc()))

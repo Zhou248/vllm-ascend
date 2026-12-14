@@ -218,6 +218,68 @@ def make_global_config(slots=32):
     return ExpertOffloadConfig(enabled=True, num_device_experts=slots, host_storage={"mode": "global_sharded"})
 
 
+@pytest.mark.parametrize("v41", [False, True])
+@pytest.mark.parametrize("graph", [False, True])
+def test_tp_checkpoint_dspark(v41, graph):
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+    _, vc, ac = make_pool_configs()
+    config = make_global_config(42)
+    vc.parallel_config.tensor_parallel_size = 2
+    vc.parallel_config.enable_expert_parallel = True
+    vc.speculative_config.draft_tensor_parallel_size = 2
+    if v41:
+        vc.model_config.hf_text_config.model_type = "deepseek_v41_text"
+        vc.speculative_config.draft_model_config.hf_config = SimpleNamespace(
+            model_type="deepseek_v41", architectures=["DeepseekV41DSparkModel"]
+        )
+    vc.model_config.enforce_eager = not graph
+    vc.compilation_config = SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    validate_expert_offload_config(config, vc, ac)
+
+
+@pytest.mark.parametrize(
+    "case,match",
+    [
+        ("dp", "TP>1"),
+        ("mtp", "requires DSpark"),
+        ("pool", "expert-pool routing"),
+        ("replicated", "draft_tensor_parallel_size"),
+        ("empty", "positive num_speculative_tokens"),
+        ("adaptive", "fixed verification"),
+        ("draft_graph", "eager drafting"),
+        ("external", "checkpoint-native"),
+        ("wrong_arch", "checkpoint-native"),
+    ],
+)
+def test_global_dspark_guards(case, match):
+    _, vc, ac = make_pool_configs(method="mtp" if case == "mtp" else "dspark")
+    config = make_global_config()
+    vc.parallel_config.tensor_parallel_size = 1 if case == "dp" else 2
+    vc.parallel_config.data_parallel_size = 2 if case == "dp" else 1
+    vc.parallel_config.enable_expert_parallel = True
+    spec = vc.speculative_config
+    spec.draft_tensor_parallel_size = 1 if case == "replicated" else 2
+    spec.enable_adaptive_verification = case == "adaptive"
+    spec.enforce_eager = case != "draft_graph"
+    if case == "pool":
+        config = ExpertOffloadConfig(
+            enabled=True,
+            num_device_experts=42,
+            host_storage={"mode": "global_sharded"},
+            protected_positions=2,
+            suffix_experts=2,
+        )
+    elif case == "empty":
+        spec.num_speculative_tokens = 0
+    elif case == "external":
+        spec.draft_model_config.model = "/models/other"
+    elif case == "wrong_arch":
+        spec.draft_model_config.hf_config.architectures = ["DeepseekV41DSparkModel"]
+    with pytest.raises(ValueError, match=match):
+        validate_expert_offload_config(config, vc, ac)
+
+
 def test_host_storage_defaults_preserve_local_offload():
     config = ExpertOffloadConfig(enabled=True, num_device_experts=4)
     assert config.host_storage.mode == "local"

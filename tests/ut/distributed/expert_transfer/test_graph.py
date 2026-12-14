@@ -354,6 +354,52 @@ def test_lrc_graph_without_router_term_skips_weight_buffer(expert_factory, manag
     assert binding.lrc.layer_step(0) == 1 and binding.topk_weights_cpu is None
 
 
+def test_tp_dspark_dispatch_checks_actual_drafts_and_padded_capacity(monkeypatch):
+    from vllm_ascend import ascend_forward_context as ctx
+
+    monkeypatch.setattr(ctx, "get_standard_mc2_capacity", lambda tp: 32)
+    manager = ExpertOffloadManager()
+    manager.tp_size = 2
+    manager.tp_verify_width = 6
+    manager.bindings = {"layer": SimpleNamespace(top_k=6, num_slots=42)}
+    small, large = [
+        BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=n * 6, num_reqs=n, uniform_token_count=6)
+        for n in (2, 3)
+    ]
+    graph = object.__new__(CudaGraphManager)
+    graph._capture_descs = {CUDAGraphMode.FULL: [small, large]}
+    graph._decode_descs = {(6, 0, 1): [small, small, small, large]}
+    graph._candidates = {(18, 0): [large]}
+    graph._graphs_captured = True
+    graph._lora_dispatch_map = {}
+    manager.prepare_graph_capture(graph, lambda: False)
+    assert graph._capture_descs[CUDAGraphMode.FULL] == [small]
+    assert not manager._supports_graph_descriptor(SimpleNamespace(num_tokens=7, uniform_token_count=6))
+    for rows, drafts, prefill, width, replay in (
+        ([6], [5], False, 6, True),
+        ([6, 6], [5, 5], False, 6, True),
+        ([6, 6, 6], [5, 5, 5], False, 6, False),
+        ([6], [2], False, 6, False),
+        ([6], [5], True, 6, False),
+        ([1, 6], [0, 5], False, None, False),
+        ([6], [5], False, 6, True),
+    ):
+        manager.prepare_batch(
+            SimpleNamespace(
+                num_scheduled_tokens=rows,
+                num_draft_tokens_np=drafts,
+                is_prefilling_np=[prefill] * len(rows),
+                has_prefill=prefill,
+            )
+        )
+        manager.prepare_eager_batch(num_tokens=sum(rows), has_prefill=prefill, is_dummy=False)
+        desc = graph.dispatch(len(rows), sum(rows), width, 0)
+        assert (desc == small) is replay
+        if not replay:
+            assert desc.cg_mode == CUDAGraphMode.NONE
+        assert manager.use_mc2(desc.num_tokens) is (not prefill and sum(rows) <= 14)
+
+
 def test_tp_graph_and_eager_share_mc2_admission(monkeypatch):
     from vllm_ascend import ascend_forward_context as ctx
     from vllm_ascend.distributed.expert_transfer.expert_offload_utils import forward_scope

@@ -166,16 +166,19 @@ def validate_expert_offload_config(
         if getattr(vllm_config, name, None) is not None:
             raise ValueError(f"expert offload does not support {name}: {reason}; remove {name}")
     speculative_config = vllm_config.speculative_config
+    is_dspark = False
     if speculative_config is not None:
         # Speculative decoding is optional. This guard only limits the supported
         # composition; ordinary expert offload uses per-layer capability checks.
         draft_model_config = getattr(speculative_config, "draft_model_config", None)
         draft_hf_config = getattr(draft_model_config, "hf_config", None)
         speculative_method = getattr(speculative_config, "method", None)
-        is_dspark = (
-            speculative_method == "dspark"
-            and getattr(draft_hf_config, "model_type", None) == "deepseek_v4"
-            and getattr(draft_hf_config, "architectures", None) == ["DSparkDraftModel"]
+        # Ascend normalizes checkpoint-native V4.1 after upstream config conversion.
+        draft_type = getattr(draft_hf_config, "model_type", None)
+        architectures = getattr(draft_hf_config, "architectures", None)
+        is_dspark = speculative_method == "dspark" and (
+            (draft_type == "deepseek_v4" and architectures == ["DSparkDraftModel"])
+            or (draft_type == "deepseek_v41" and architectures == ["DeepseekV41DSparkModel"])
         )
         # vLLM normalizes the documented deepseek_mtp alias to mtp and
         # selects GLM's own MTP head from the checkpoint configuration.
@@ -193,7 +196,7 @@ def validate_expert_offload_config(
             or not (is_dspark or is_glm_mtp)
         ):
             raise ValueError(
-                "expert offload speculative_config supports only checkpoint-native DeepSeek V4 DSpark "
+                "expert offload speculative_config supports only checkpoint-native DeepSeek V4/V4.1 DSpark "
                 "or GLM-5.3-Flash MTP, with eager drafting and fixed verification"
             )
     weight_offload_config = vllm_config.offload_config
@@ -219,8 +222,16 @@ def validate_expert_offload_config(
             )
         if topology.data_parallel_size > 1 and not vllm_config.model_config.enforce_eager:
             raise ValueError("DP-only global_sharded expert offload requires enforce_eager=True")
-        if speculative_config is not None or pool_enabled:
-            raise ValueError("global_sharded eager offload does not yet support speculative decoding or DSpark pools")
+        if pool_enabled:
+            raise ValueError("global_sharded expert offload does not support DSpark expert-pool routing")
+        if speculative_config is not None:
+            if not is_dspark or topology.tensor_parallel_size <= 1:
+                raise ValueError("global_sharded speculative decoding requires DSpark with TP>1 and DP=1")
+            if speculative_config.draft_tensor_parallel_size != topology.tensor_parallel_size:
+                raise ValueError("global_sharded DSpark requires draft_tensor_parallel_size equal to target TP")
+            draft_tokens = speculative_config.num_speculative_tokens
+            if draft_tokens is None or draft_tokens <= 0:
+                raise ValueError("global_sharded DSpark requires positive num_speculative_tokens")
         if getattr(parallel_config, "enable_fault_tolerance", False):
             raise ValueError("global_sharded eager offload requires static workers without fault tolerance")
 
