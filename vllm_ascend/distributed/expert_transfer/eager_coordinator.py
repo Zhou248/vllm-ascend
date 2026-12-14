@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Serialized static-EP eager execution: plan, materialize, READY, commit."""
+"""Serialized static-EP eager and FULL execution: plan, materialize, READY, commit."""
 
 from __future__ import annotations
 
@@ -48,8 +48,11 @@ class ExpertOffloadControl:
         if ep.world_size != first.owner_layout.ep_size or ep.rank_in_group != first.owner_layout.ep_rank:
             raise ValueError("runtime EP rank/size differs from canonical checkpoint ownership")
         tp = get_tp_group()
-        if first.topology.tensor_parallel_size > 1 and list(tp.ranks) != list(ep.ranks):
-            raise ValueError("TP-only eager offload requires TP and EP to have identical rank order")
+        if first.topology.tensor_parallel_size > 1:
+            from vllm_ascend.distributed.parallel_state import get_mc2_group
+
+            if list(tp.ranks) != list(ep.ranks) or list(get_mc2_group().ranks) != list(ep.ranks):
+                raise ValueError("TP-only offload requires TP, EP and MC2 to have identical rank order")
         group = dist.new_group(ranks=ep.ranks, backend="gloo", timeout=CONTROL_TIMEOUT, use_local_synchronization=True)
         return cls(group, owns_group=True)
 
@@ -172,40 +175,96 @@ class EagerExpertCoordinator:
     def _failure(self, exc):
         return f'rank={self.control.rank}: {type(exc).__name__}: {exc}'
 
-    def prepare(self, binding, layer, topk_ids, topk_weights):
+    def prepare(self, binding, layer, topk_ids, topk_weights, *, use_mc2=False):
         if self.failed:
             raise RuntimeError("eager expert weights may be partially overwritten; restart the workers")
         try:
-            return self._prepare(binding, layer, topk_ids, topk_weights)
+            return self._prepare(binding, layer, topk_ids, topk_weights, use_mc2)
         except BaseException:
             # Preserving an old map cannot undo an in-place partial H2D.
             self.failed = True
             raise
 
-    def _prepare(self, binding, layer, topk_ids, topk_weights):
+    def _prepare(self, binding, layer, topk_ids, topk_weights, use_mc2):
         manager = binding.manager
         batch = manager.eager_batch or EagerBatchState()
-        previous = self.previous[binding.layer_name]
+        real_tokens = 0 if batch.is_dummy else batch.num_tokens
+        weights, real_rows, use_full = self._coordinate(
+            binding, topk_ids, topk_weights, real_tokens, batch.has_prefill, resident_only=use_mc2
+        )
+        ids = topk_ids.clone()
+        weights_topk = topk_weights.clone()
+        weights_topk[real_rows:] = 0
+        if use_full:
+            # Preserve force-balanced profile routes. All owner weights exist.
+            ids.clamp_(0, binding.num_experts - 1)
+        else:
+            ids[real_rows:] = 0
+            ids = binding.mapping.remap(ids)
+            ids[real_rows:] = 0
+        if use_mc2:
+            active = torch.arange(len(ids), device=ids.device, dtype=torch.int32) < real_rows
+            view, comm = binding.mc2_view(layer, active)
+            return view, ids, weights_topk, comm
+        physical_count = binding.num_experts if use_full else self.control.size * binding.num_slots
+        comm = manager.get_comm(binding, layer.moe_config, physical_count)
+        view = ExpertWeightView(layer, weights)
+        view.global_num_experts = physical_count
+        view.local_num_experts = physical_count // self.control.size
+        view.moe_config = comm.moe_config if comm is not None else layer.moe_config
+        return view, ids, weights_topk, comm
+
+    def update_graph(self, binding, count):
+        """Consume only the stream-ordered snapshots, never the next scheduler batch."""
+        if self.failed:
+            raise RuntimeError("distributed offload failed during a previous execution")
+        ids = binding.topk_ids_cpu[:count].view(-1, binding.top_k)
+        scores = binding.topk_weights_cpu
+        if scores is not None:
+            scores = scores[:count].view_as(ids)
+        tokens = int(binding.observation_tokens_cpu[0])
+        try:
+            # Independent load stream: never wait for the stream blocked on
+            # this callback. TorchExpertTransfer fences staged DMA before READY.
+            torch.npu.set_device(binding.device)
+            with torch.npu.stream(binding.manager.graph_load_stream):
+                self._coordinate(binding, ids, scores, tokens, False, resident_only=True, captured=True)
+        except BaseException:
+            self.failed = True
+            raise
+
+    def _coordinate(self, binding, ids, scores, real_tokens, has_prefill, *, resident_only, captured=False):
+        manager = binding.manager
         snapshot = None
         failure = None
         real_rows = 0
         try:
-            if topk_weights is None or topk_weights.shape != topk_ids.shape:
-                raise ValueError("eager offload requires matching route IDs and weights")
-            real_tokens = 0 if batch.is_dummy else batch.num_tokens
-            start = self.control.rank * topk_ids.shape[0] if binding.topology.tensor_parallel_size > 1 else 0
-            real_rows = max(0, min(topk_ids.shape[0], real_tokens - start))
-            ids_cpu = topk_ids.detach().to(device="cpu", dtype=torch.long)
-            scores_cpu = topk_weights.detach().to(device="cpu", dtype=torch.float32)
+            if not captured:
+                if scores is None or scores.shape != ids.shape:
+                    raise ValueError("eager offload requires matching route IDs and weights")
+                # Retire the previous graph callback and its map read before
+                # accessing committed residency. Report copy failures to peers.
+                ids = ids.detach().to(device="cpu", dtype=torch.long)
+                scores = scores.detach().to(device="cpu", dtype=torch.float32)
+            tp = binding.topology.tensor_parallel_size
+            # TP replicates the DP batch, then splits the descriptor contiguously.
+            # Even ranks with zero real rows contribute a snapshot and READY.
+            rows = ids.shape[0]
+            if resident_only and not 0 <= real_tokens <= tp * rows:
+                raise ValueError("invalid real DP row count for MC2 descriptor")
+            start = self.control.rank * rows if tp > 1 else 0
+            real_rows = max(0, min(rows, real_tokens - start))
             snapshot = RankRoutingSnapshot.from_cpu(
-                self.control.rank, ids_cpu, num_tokens=real_rows, router_scores=scores_cpu
+                self.control.rank, ids, num_tokens=real_rows, router_scores=scores
             )
             if any(not 0 <= eid < binding.num_experts for row in snapshot.topk_ids for eid in row):
                 raise ValueError("real routes contain an invalid logical expert")
         except Exception as exc:
             failure = self._failure(exc)
+        previous = self.previous[binding.layer_name]
         packets = self.control.gather(
-            ("routes", binding.layer_key), (failure, previous, snapshot, batch.has_prefill and real_rows > 0)
+            ("routes", binding.layer_key, captured, resident_only, real_tokens if resident_only else None),
+            (failure, previous, snapshot, has_prefill and real_rows > 0),
         )
         errors = [item[0] for item in packets if item[0]]
         if errors:
@@ -214,14 +273,17 @@ class EagerExpertCoordinator:
             raise RuntimeError("expert offload ranks disagree on the committed global residency")
         snapshots = [item[2] for item in packets]
         has_prefill = any(item[3] for item in packets)
-        use_full = has_prefill or not any(item.topk_ids for item in snapshots)
-        manager.has_prefill = has_prefill
+        use_full = has_prefill or (not resident_only and not any(item.topk_ids for item in snapshots))
+        if not resident_only:
+            manager.has_prefill = has_prefill
         placement = None
         failure = None
         try:
             if not use_full:
                 placement = binding.plan_global_expert_loads(snapshots, previous)
                 use_full = not placement.fits_capacity
+            if resident_only and use_full:
+                raise RuntimeError("admitted MC2 batch cannot switch to owner weights mid-forward")
         except Exception as exc:
             failure = self._failure(exc)
         proposals = self.control.gather(
@@ -245,32 +307,11 @@ class EagerExpertCoordinator:
             failure = self._failure(exc)
         # Idle and zero-miss ranks must participate, before any map publication.
         self.control.check(("ready", binding.layer_key), failure)
-        if use_full:
-            physical_count = binding.num_experts
-            padding_expert = 0
-        else:
+        if not use_full:
             binding.commit_resident(placement.per_rank_experts[self.control.rank])
             self.previous[binding.layer_name] = placement.residency
             binding.mapping.update_global(placement.log2phy)
-            physical_count = self.control.size * binding.num_slots
-            padding_expert = placement.per_rank_experts[0][0]
-        ids = topk_ids.clone()
-        weights_topk = topk_weights.clone()
-        if use_full:
-            # Preserve force-balanced profile routes instead of concentrating
-            # an entire dummy/profile batch on owner 0. All owner weights exist.
-            ids.clamp_(0, binding.num_experts - 1)
-        else:
-            ids[real_rows:] = padding_expert
-        weights_topk[real_rows:] = 0
-        if not use_full:
-            ids = binding.mapping.remap(ids)
-        comm = manager.get_comm(binding, layer.moe_config, physical_count)
-        view = ExpertWeightView(layer, weights)
-        view.global_num_experts = physical_count
-        view.local_num_experts = physical_count // self.control.size
-        view.moe_config = comm.moe_config if comm is not None else layer.moe_config
-        return view, ids, weights_topk, comm
+        return weights, real_rows, use_full
 
     def close(self):
         for binding in self.bindings:

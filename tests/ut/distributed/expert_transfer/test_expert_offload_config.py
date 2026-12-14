@@ -437,7 +437,7 @@ def test_global_canonical_owner_requires_linear_placement(placement):
 
 
 @pytest.mark.parametrize('tp,dp', [(2, 1), (1, 2)])
-def test_global_runtime_requires_eager_and_static_workers(tp, dp):
+def test_global_runtime_graph_topology_and_static_workers(tp, dp):
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
     vc, ac = make_configs()
@@ -446,8 +446,13 @@ def test_global_runtime_requires_eager_and_static_workers(tp, dp):
     config = make_global_config()
     vc.model_config.enforce_eager = False
     vc.compilation_config = SimpleNamespace(mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE)
-    with pytest.raises(ValueError, match='requires enforce_eager=True'):
-        validate_expert_offload_config(config, vc, ac)
+    for mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
+        vc.compilation_config.cudagraph_mode = mode
+        if dp == 1:
+            validate_expert_offload_config(config, vc, ac)
+        else:
+            with pytest.raises(ValueError, match="requires enforce_eager=True"):
+                validate_expert_offload_config(config, vc, ac)
     vc.model_config.enforce_eager = True
     vc.parallel_config.enable_fault_tolerance = True
     with pytest.raises(ValueError, match='without fault tolerance'):

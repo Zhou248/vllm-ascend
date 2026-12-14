@@ -149,7 +149,10 @@ def test_graph_padding_does_not_load_experts_or_change_real_outputs(
         "ExpertOffloadMoEMethod",
         {"apply"},
         ReferenceMoEMethod,
-        {"_EXTRA_CTX": SimpleNamespace(moe_comm_method=None)},
+        {
+            "_EXTRA_CTX": SimpleNamespace(moe_comm_method=None, moe_comm_type=None),
+            "MoECommType": SimpleNamespace(MC2=object()),
+        },
     )()
 
     real_ids = torch.stack([torch.arange(84, 90).roll(row) for row in range(6)])
@@ -231,6 +234,7 @@ def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(
 
         binding = LayerOffloadBinding.__new__(LayerOffloadBinding)
         binding.layer_name = "injected_failure"
+        binding.owner_layout = SimpleNamespace(ep_size=1)
         binding.device = "cpu"
         binding.manager = SimpleNamespace(graph_load_stream=None)
         binding.topk_ids_cpu = torch.tensor([4])
@@ -348,3 +352,71 @@ def test_lrc_graph_without_router_term_skips_weight_buffer(expert_factory, manag
     manager.prepare_cache_observation(1, has_prefill=False)
     binding.prepare_graph(torch.tensor([[4, 5]]))
     assert binding.lrc.layer_step(0) == 1 and binding.topk_weights_cpu is None
+
+
+def test_tp_graph_and_eager_share_mc2_admission(monkeypatch):
+    from vllm_ascend import ascend_forward_context as ctx
+    from vllm_ascend.distributed.expert_transfer.expert_offload_utils import forward_scope
+
+    manager = ExpertOffloadManager()
+    manager.tp_size = 2
+    manager.bindings = {"a": SimpleNamespace(top_k=6, num_slots=42), "b": SimpleNamespace(top_k=2, num_slots=16)}
+    config = SimpleNamespace(enabled=True, host_storage=SimpleNamespace(mode="global_sharded"))
+    monkeypatch.setattr(ctx, "is_moe_model", lambda _: True)
+    monkeypatch.setattr(ctx, "get_ascend_config", lambda: SimpleNamespace(expert_offload_config=config))
+    monkeypatch.setattr(ctx, "get_standard_mc2_capacity", lambda tp: 32)
+    descs = {
+        n: BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=n, num_reqs=n, uniform_token_count=1)
+        for n in (8, 14, 16)
+    }
+    graph = object.__new__(CudaGraphManager)
+    graph._capture_descs = {CUDAGraphMode.FULL: list(descs.values())}
+    graph._decode_descs = {(1, 0, 1): [descs[8]] * 9 + [descs[14]] * 6 + [descs[16]] * 2}
+    graph._candidates = {}
+    graph._graphs_captured = True
+    graph._lora_dispatch_map = {}
+    manager.prepare_graph_capture(graph, lambda: False)
+    assert graph._capture_descs[CUDAGraphMode.FULL] == [descs[8], descs[14]]
+    with forward_scope(manager):
+        for n, prefill, dummy, mc2 in (
+            (3, False, False, True),
+            (14, False, False, True),
+            (15, False, False, False),
+            (2, True, False, False),
+            (1, False, True, False),
+            (1, False, False, True),
+        ):
+            manager.prepare_eager_batch(num_tokens=n, has_prefill=prefill, is_dummy=dummy)
+            desc = graph.dispatch(n, n, 1, 0)
+            assert (desc.cg_mode == CUDAGraphMode.FULL) is mc2
+            expected = ctx.MoECommType.MC2 if mc2 else ctx.MoECommType.ALLTOALL
+            assert ctx.select_moe_comm_method(desc.num_tokens, object()) == expected
+        monkeypatch.setattr(ctx, "get_standard_mc2_capacity", lambda tp: 8)
+        assert not manager._supports_graph_descriptor(descs[14])
+        assert not manager.use_mc2(14)
+    assert ctx.select_moe_comm_method(1, object()) == ctx.MoECommType.ALLTOALL
+
+
+@pytest.mark.parametrize("rank,real,active", [(0, 3, [True, True]), (1, 3, [True, False]), (1, 2, [False, False])])
+def test_tp_odd_descriptor_masks_graph_and_tp_padding(
+    expert_factory, manager_factory, native_runtime, rank, real, active
+):
+    # Three tokens x two routes fit six global slots, but the TP shard
+    # contains four route entries, exceeding the three local resident slots.
+    layer, _ = expert_factory(experts=12, ep_size=2, ep_rank=rank, slots=3)
+    manager = manager_factory(layer)
+    binding = layer._expert_offload_binding
+    assert binding.topk_ids_cpu.numel() == 4
+    assert binding.topk_weights_cpu.numel() == 4
+    manager.eager_coordinator = Mock()
+    manager.prepare_cache_observation(real, has_prefill=False)
+    binding.mapping.update_global((2, 3, 4, 5, 0, 1) + (-1,) * 6)
+    ids = torch.tensor([[0, 1], [2, 3]])
+    padding = ~torch.tensor(active)
+    ids[padding] = -999
+    view, physical, scores, _ = binding.prepare_tp_graph(layer, ids, torch.ones(2, 2))
+    assert view.ascend_mc2_mask.tolist() == active
+    assert torch.all(physical[padding] == 0) and torch.all(scores[padding] == 0)
+    assert torch.equal(physical[~padding], ids[~padding] + 2)
+    assert binding.observation_tokens_cpu.tolist() == [real]
+    manager.eager_coordinator.update_graph.assert_called_once_with(binding, 4)

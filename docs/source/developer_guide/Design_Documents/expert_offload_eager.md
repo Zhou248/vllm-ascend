@@ -1,8 +1,8 @@
-# Multi-worker eager expert offload
+# Multi-worker expert offload with MRV2 eager and FULL decode
 
 ## Scope and validation status
 
-The eager runtime connects the existing owner storage, global routing snapshots,
+The runtime connects the existing owner storage, global routing snapshots,
 LRC and deterministic placement planner. Supported runtime topologies are
 TP>1/DP1 and TP1/DP>1 with static EP size P=TP*DP, in one container and PID
 namespace on Ascend 950. Runtime admission follows the actual EP group size.
@@ -28,7 +28,7 @@ test override. Production checkpoint acceptance and performance measurements
 remain separate work.
 
 The single-worker local path and its existing graph hooks remain available.
-Global graph execution, speculative decoding, DSpark pools, fault tolerance,
+DP-only graphs, global speculative decoding, DSpark pools, fault tolerance,
 combined TP>1/DP>1 and cross-container/node execution
 are rejected. EPLB, elastic EP, SP, biased/fused shared experts and the existing
 offload configuration conflicts remain unsupported.
@@ -39,7 +39,7 @@ offload configuration conflicts remain unsupported.
    EP group rank and model/backbone/layer namespace to each binding.
 2. After native loading, workers create a separate Gloo control group with a
    300-second operation timeout. The native EP group is neither changed nor
-   destroyed. TP-only execution checks identical TP/EP rank order.
+   destroyed. TP-only execution checks identical TP/EP/MC2 rank order.
 3. Workers agree on layer order, native field layouts, capacity, topology and
    LRC parameters. Different containers/PID namespaces fail before source mapping.
 4. Each owner publishes exact prepared native bytes into anonymous memfd regions.
@@ -49,9 +49,9 @@ offload configuration conflicts remain unsupported.
 5. The runner preserves its real local token count before TP padding. Global
    offload keeps DP coordination enabled. Idle, dummy and profile rows contribute
    zero routing history; TP token partitions contribute each real token once.
-6. All eager batches select AllToAll before MoE prepare. Resident and owner modes
-   share this prepare/finalize algorithm; only the execution weights, physical
-   expert count and dispatch object change after routing.
+6. Before MoE prepare, TP-only decode selects MC2 if every layer fits the
+   global slot budget and the execution size fits standard MC2. Other batches
+   use AllToAll. A FULL graph always captures resident MC2, including warmup.
 7. Prefill on any active rank and all-dummy/profile forwards use complete owner
    shards. Decode snapshots are gathered in EP rank order and observed once by the
    existing LRC. A global overflow proposal selects owner mode on every rank.
@@ -82,7 +82,8 @@ is released; there is no shared path cleanup or global service configuration.
 Use the existing typed additional config; no new environment variables or runtime
 configuration keys are introduced. `num_device_experts` remains slots per worker.
 Require `top_k <= P*S < E` and `E % P == 0`, with linear native EP placement and
-expert-internal TP=1. Enable `--enforce-eager` and `--enable-expert-parallel`.
+expert-internal TP=1. Enable `--enable-expert-parallel`. DP-only runs require
+`--enforce-eager`. TP-only runs support both eager and FULL decode.
 
 ```json
 {
@@ -99,6 +100,36 @@ Set TP>1 with DP=1, or TP=1 with DP>1, using the existing upstream flags. Adjust
 checkpoint's expert count and top-k. The two shared owner-pool buffers contain
 `E/P` experts each and are reused across compatible layers; account for both
 buffers and per-layer resident weights in the NPU memory budget.
+
+## TP-only FULL decode
+
+Remove `--enforce-eager` for graph execution. For TP=EP=2, DP=1, S=42,
+top-k=6 and a scheduler limit of at least 16 requests, one example is
+
+```bash
+--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,12,14]}'
+```
+
+Use the same offload configuration as above with `num_device_experts` set
+to 42. `enable_fused_mc2=0` allows ordinary MC2. A descriptor of size G is
+eligible if `G * top_k <= TP * S` for each layer and G fits standard MC2.
+Here G=14 fits exactly. Larger batches run eager AllToAll. Decode without
+a captured bucket can still use eager MC2 when its execution size fits.
+Prefill, mixed batches and profiling use eager AllToAll.
+
+The runner snapshots the real DP row count R before padding. TP rank r
+owns `clamp(R - r * L, 0, L)` real rows, where `L = ceil(G / TP)`.
+The graph computes the active mask from the device count on each replay.
+It copies that count and routes to pinned buffers in stream order. The host
+callback follows the same route, plan, load and READY protocol as eager.
+A rank with zero source rows can still receive work and must join every
+collective. Any overflow after MC2 admission is fatal. The graph cannot
+change the communication algorithm while executing.
+
+Run `tests/e2e/pull_request/two_card/test_expert_offload_tp_graph.py`
+on two Ascend 950 devices to compare FULL against automatic eager offload.
+The test uses a generated checkpoint and checks padding, admission at the
+boundary, overflow, and graph reentry.
 
 ## Output acceptance
 

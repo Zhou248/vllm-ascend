@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.quant_type import QuantType
 
@@ -49,7 +49,9 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
         original_comm = _EXTRA_CTX.moe_comm_method
         try:
             execution_layer, physical_topk_ids, execution_weights, execution_comm = (
-                layer._expert_offload_binding.prepare(layer, topk_ids, topk_weights)
+                layer._expert_offload_binding.prepare(
+                    layer, topk_ids, topk_weights, use_mc2=_EXTRA_CTX.moe_comm_type == MoECommType.MC2
+                )
             )
             _EXTRA_CTX.moe_comm_method = execution_comm
             return super().apply(

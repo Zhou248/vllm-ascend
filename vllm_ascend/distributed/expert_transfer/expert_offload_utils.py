@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -14,6 +15,25 @@ if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
     from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+
+# Upstream creates ForwardContext inside execute_model. Scope the target manager
+# to that call (or capture, including warmup), never to the lifetime of a job.
+_ACTIVE_MANAGER: ContextVar[ExpertOffloadManager | None] = ContextVar("expert_offload_manager", default=None)
+
+
+@contextmanager
+def forward_scope(manager: ExpertOffloadManager | None):
+    token = _ACTIVE_MANAGER.set(manager)
+    try:
+        yield
+    finally:
+        _ACTIVE_MANAGER.reset(token)
+
+
+def use_mc2(num_tokens: int | None) -> bool:
+    manager = _ACTIVE_MANAGER.get()
+    return manager is not None and manager.use_mc2(num_tokens)
 
 
 class ExpertMapBuffer:

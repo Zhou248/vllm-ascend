@@ -106,6 +106,8 @@ def test_acl_graph_replay_updates_nz_slots(expert_bundle, monkeypatch):
     binding = object.__new__(LayerOffloadBinding)
     binding.__dict__.update(
         manager=manager,
+        owner_layout=store.owner_layout,
+        source_provider=None,
         adapter=adapter,
         host_store=store,
         resident=resident,
@@ -223,19 +225,30 @@ class ExpertOffloadAuditWorker:
                     {
                         "prefill": bool(batch_req_state.has_prefill),
                         "tokens": int(batch_desc.num_tokens),
+                        "real_tokens": int(batch_req_state.num_tokens),
                         "mode": batch_desc.cg_mode.name,
                     }
                 )
                 return prepare(scheduler_output, batch_req_state, batch_desc)
 
             runner._prepare_inputs_impl = observed_prepare
-            replay = runner.cudagraph_manager.run_fullgraph
+            if manager.tp_size > 1:
+                get_comm = manager.get_comm
 
-            def observed_replay(*args, **kwargs):
-                audit["replays"] += 1
-                return replay(*args, **kwargs)
+                def observed_comm(*args, **kwargs):
+                    comm = get_comm(*args, **kwargs)
+                    audit["steps"][-1]["comm"] = type(comm).__name__
+                    return comm
 
-            runner.cudagraph_manager.run_fullgraph = observed_replay
+                manager.get_comm = observed_comm
+            if runner.cudagraph_manager is not None:
+                replay = runner.cudagraph_manager.run_fullgraph
+
+                def observed_replay(*args, **kwargs):
+                    audit["replays"] += 1
+                    return replay(*args, **kwargs)
+
+                runner.cudagraph_manager.run_fullgraph = observed_replay
         audit = runner._expert_offload_test_audit
         bindings = tuple(manager.bindings.values())
         snapshot = {
@@ -246,7 +259,7 @@ class ExpertOffloadAuditWorker:
             "pool_addresses": [
                 {name: tensor.data_ptr() for name, tensor in buffer.items()} for buffer in manager.full_pool.buffers
             ],
-            "capture_sizes": list(runner.cudagraph_manager.capture_sizes),
+            "capture_sizes": list(getattr(runner.cudagraph_manager, "capture_sizes", ())),
             "layer_names": [binding.layer_name for binding in bindings],
             "loaded": all(binding.host_store.prepared for binding in bindings),
             "policy_steps": {binding.layer_name: binding.lrc.layer_step(0) for binding in bindings},
@@ -264,22 +277,27 @@ class ExpertOffloadAuditWorker:
 
 
 @pytest.fixture(autouse=True)
-def use_mrv2(monkeypatch):
+def use_mrv2(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
 
 @pytest.fixture(scope="module")
 def tiny_checkpoint(tmp_path_factory):
+    return build_tiny_checkpoint(tmp_path_factory)
+
+
+def build_tiny_checkpoint(tmp_path_factory, hidden=256):
     """Write ordinary HF shards with real packed MXFP weights and E8M0 scales."""
     root = tmp_path_factory.mktemp("mxfp4-qwen3-moe")
-    hidden, intermediate, experts, layers, vocab = 256, 256, 8, 3, 256
+    intermediate, experts, layers, vocab = 256, 8, 3, 256
     config = Qwen3MoeConfig(
         vocab_size=vocab,
         hidden_size=hidden,
         intermediate_size=512,
         moe_intermediate_size=intermediate,
         num_hidden_layers=layers,
-        num_attention_heads=4,
+        num_attention_heads=hidden // 64,
         num_key_value_heads=2,
         head_dim=64,
         num_experts=experts,
@@ -334,7 +352,7 @@ def tiny_checkpoint(tmp_path_factory):
 
 
 def _stop(llm):
-    llm.llm_engine.engine_core.shutdown()
+    llm.llm_engine.engine_core.shutdown(timeout=30)
     gc.collect()
     torch.npu.empty_cache()
 

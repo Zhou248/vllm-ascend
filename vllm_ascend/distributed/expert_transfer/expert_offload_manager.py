@@ -16,7 +16,7 @@ from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 from .expert_offload_config import ExpertOffloadTopology, validate_expert_offload_layer
-from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
+from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor, forward_scope
 from .expert_weight_transfer import TorchExpertTransfer
 from .global_routing import RankRoutingSnapshot, merge_rank_routes
 from .global_store.owner import ExpertOwnerLayout
@@ -294,27 +294,40 @@ class LayerOffloadBinding:
             torch.npu.current_stream(self.device).synchronize()
             self.host_store.convert_to_native_layout(self.adapter, self.device)
         self.mapping = ExpertMapBuffer(self.num_experts, self.device)
-        # Capturable descriptors bound route entries by the resident capacity.
+        # A TP shard may contain a final padding row even when G*K fits
+        # globally. Reserve a whole local row, including all K route entries.
+        route_capacity = self.num_slots
+        if self.topology.tensor_parallel_size > 1:
+            route_capacity = math.ceil(self.num_slots / self.top_k) * self.top_k
+            start = self.owner_layout.ep_rank * self.num_slots
+            physical = torch.arange(self.owner_layout.ep_size * self.num_slots, dtype=torch.int32, device="cpu")
+            physical.sub_(start)
+            physical.masked_fill_((physical < 0) | (physical >= self.num_slots), -1)
+            self.mc2_expert_map = physical.to(self.device)
         self.topk_ids_cpu = torch.empty(
-            self.num_slots, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
+            route_capacity, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
         )
         self.observation_tokens_cpu = torch.empty(
             1, dtype=torch.int32, device="cpu", pin_memory=self.device.type == "npu"
         )
         if self.lrc.router_weight:
             self.topk_weights_cpu = torch.empty(
-                self.num_slots, dtype=torch.float32, device="cpu", pin_memory=self.device.type == "npu"
+                route_capacity, dtype=torch.float32, device="cpu", pin_memory=self.device.type == "npu"
             )
         # Preserve Parameter objects and their loader metadata.
         for name, tensor in self.resident.items():
             getattr(layer, name).data = tensor
         self.slot_to_expert = initial_experts
 
-    def prepare(self, layer, topk_ids, topk_weights=None):
+    def prepare(self, layer, topk_ids, topk_weights=None, *, use_mc2=False):
         if self.owner_layout.ep_size > 1:
             if self.manager is None or self.manager.eager_coordinator is None:
                 raise NotImplementedError("distributed expert dispatch requires an initialized eager coordinator")
-            return self.manager.eager_coordinator.prepare(self, layer, topk_ids, topk_weights)
+            if self.device.type == "npu" and torch.npu.is_current_stream_capturing():
+                if not use_mc2:
+                    raise RuntimeError("distributed FULL offload requires MC2 admission before capture")
+                return self.prepare_tp_graph(layer, topk_ids, topk_weights)
+            return self.manager.eager_coordinator.prepare(self, layer, topk_ids, topk_weights, use_mc2=use_mc2)
         # Loading attaches the manager and creates the map before any forward.
         manager = cast(ExpertOffloadManager, self.manager)
         mapping = cast(ExpertMapBuffer, self.mapping)
@@ -498,12 +511,42 @@ class LayerOffloadBinding:
         self.slot_to_expert = tuple(slot_to_expert)
         cast(ExpertMapBuffer, self.mapping).update(self.slot_to_expert)
 
+    def prepare_tp_graph(self, layer, topk_ids, topk_weights):
+        assert self.manager is not None and self.manager.observation_tokens is not None
+        rows = topk_ids.shape[0]
+        offset = self.owner_layout.ep_rank * rows
+        # This comparison runs on every replay. The runner's generic MC2 mask
+        # can include graph padding and can be rewritten by attention updates.
+        positions = torch.arange(rows, device=topk_ids.device, dtype=torch.int32) + offset
+        active = positions < self.manager.observation_tokens
+        padding = ~active[:, None]
+        safe_ids = topk_ids.masked_fill(padding, 0)
+        ids = self.prepare_graph(safe_ids, topk_weights).masked_fill(padding, 0)
+        view, comm = self.mc2_view(layer, active)
+        return view, ids, topk_weights.masked_fill(padding, 0), comm
+
+    def mc2_view(self, layer, active):
+        assert self.manager is not None
+        count = self.owner_layout.ep_size * self.num_slots
+        comm = self.manager.get_comm(self, layer.moe_config, count, use_mc2=True)
+        view = ExpertWeightView(layer, self.resident)
+        view.global_num_experts = count
+        view.local_num_experts = self.num_slots
+        view.moe_config = comm.moe_config if comm is not None else layer.moe_config
+        view.ascend_expert_map = self.mc2_expert_map
+        view.global_redundant_expert_num = 0
+        view.ascend_mc2_mask = active
+        return view, comm
+
     @torch.inference_mode()
     def update_graph(self, num_topk_ids) -> None:
         try:
             manager = cast(ExpertOffloadManager, self.manager)
             # Each graph supplies its own fixed length; unused tail entries are stale.
             ids_cpu = self.topk_ids_cpu[:num_topk_ids]
+            if self.owner_layout.ep_size > 1:
+                manager.eager_coordinator.update_graph(self, num_topk_ids)
+                return
             selected_expert_ids = set(ids_cpu.tolist())
             observed = None
             assert self.observation_tokens_cpu is not None
@@ -692,6 +735,8 @@ class ExpertOffloadManager:
         self.graph_streams = set()
         self.eager_coordinator = None
         self.eager_batch = None
+        self.tp_size = 1
+        self.capturing_decode = False
 
     @property
     def has_prefill(self):
@@ -729,6 +774,9 @@ class ExpertOffloadManager:
         )
 
     def can_dispatch_graph(self, uniform_token_count: int | None) -> bool:
+        if self.tp_size > 1:
+            batch = self.eager_batch
+            return uniform_token_count == 1 and batch is not None and not batch.has_prefill and not batch.is_dummy
         return self.dspark_expert_pool is None or uniform_token_count in (None, 1) or self.verify_graph_eligible
 
     def dispatch_graph(
@@ -806,8 +854,33 @@ class ExpertOffloadManager:
             torch.npu._unsubscribe_report(stream)
         self.graph_streams.clear()
 
+    def _fits_mc2(self, tokens: int | None) -> bool:
+        from vllm_ascend.ascend_forward_context import get_standard_mc2_capacity
+
+        capacity = get_standard_mc2_capacity(self.tp_size)
+        return (
+            self.tp_size > 1
+            and tokens is not None
+            and capacity is not None
+            and 0 < tokens <= capacity
+            and bool(self.bindings)
+            and all(tokens * b.top_k <= self.tp_size * b.num_slots for b in self.bindings.values())
+        )
+
+    def use_mc2(self, num_tokens: int | None) -> bool:
+        if self.tp_size == 1:
+            return False
+        if self.capturing_decode:
+            return self._fits_mc2(num_tokens)
+        batch = self.eager_batch
+        if batch is None or batch.has_prefill or batch.is_dummy or num_tokens is None:
+            return False
+        return self._fits_mc2(max(batch.num_tokens, num_tokens))
+
     def _supports_graph_descriptor(self, desc) -> bool:
         """Bound distinct routes by the padded size, including dummy/padding rows."""
+        if self.tp_size > 1:
+            return desc.uniform_token_count == 1 and self._fits_mc2(desc.num_tokens)
         return (
             bool(self.bindings)
             and desc.uniform_token_count is not None
@@ -817,7 +890,7 @@ class ExpertOffloadManager:
         )
 
     def prepare_graph_capture(self, graph_manager, needs_capture) -> None:
-        if self.dspark_expert_pool is not None:
+        if self.dspark_expert_pool is not None or self.tp_size > 1:
             dispatch_fn = graph_manager.dispatch
             # Keep the policy local to this target graph manager. Repeated
             # initialization must not add another check to every dispatch.
@@ -839,6 +912,9 @@ class ExpertOffloadManager:
                 key: list(takewhile(self._supports_graph_descriptor, descs))
                 for key, descs in graph_manager._decode_descs.items()
             }
+        if self.tp_size > 1:
+            # Upstream needs_capture checks the number of keys, not the lists.
+            graph_manager._capture_descs = {k: v for k, v in graph_manager._capture_descs.items() if v}
         if needs_capture():
             self.device = graph_manager.device
             self.graph_load_stream = torch.npu.Stream(device=graph_manager.device)
@@ -855,7 +931,19 @@ class ExpertOffloadManager:
     def capture(self, capture_fn, *args, **kwargs):
         self.prepare_cache_observation(0, has_prefill=False)
         self.full_pool.graph_residency_pending = True
-        return capture_fn(*args, **kwargs)
+        if self.tp_size == 1:
+            return capture_fn(*args, **kwargs)
+        # Upstream warms up and captures with runtime mode NONE. Both need
+        # the resident MC2 path and neither may observe a previous real batch.
+        previous = self.eager_batch
+        self.prepare_eager_batch(num_tokens=0, has_prefill=False, is_dummy=True)
+        self.capturing_decode = True
+        try:
+            with forward_scope(self):
+                return capture_fn(*args, **kwargs)
+        finally:
+            self.capturing_decode = False
+            self.eager_batch = previous
 
     def prepare_cache_observation(self, num_observed_tokens: int, *, has_prefill: bool) -> None:
         self.has_prefill = has_prefill
@@ -875,7 +963,9 @@ class ExpertOffloadManager:
         for binding in self.bindings.values():
             binding.manager = self
         self.full_pool.allocate(self.bindings.values())
-        device = next(iter(self.bindings.values())).device
+        first = next(iter(self.bindings.values()))
+        self.tp_size = first.topology.tensor_parallel_size
+        device = first.device
         self.observation_tokens = torch.zeros(1, dtype=torch.int32, device=device)
 
     def initialize_dspark_expert_pool(self, runner: NPUModelRunner) -> None:
@@ -915,11 +1005,11 @@ class ExpertOffloadManager:
             binding._uses_dspark_expert_pool = True
             layer.router._expert_pool_binding = binding
 
-    def get_comm(self, binding, moe_config, num_physical_experts):
+    def get_comm(self, binding, moe_config, num_physical_experts, *, use_mc2=False):
         # Lazy import avoids an initialization cycle with quantization and routed experts.
-        from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, AlltoAllCommImpl
+        from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, AlltoAllCommImpl, MC2CommImpl
 
-        comm_key = (binding.layer_name, num_physical_experts)
+        comm_key = (binding.layer_name, num_physical_experts, use_mc2)
         if comm_key not in self.comm_methods:
             execution_moe_config = replace(
                 moe_config,
@@ -927,7 +1017,13 @@ class ExpertOffloadManager:
                 num_local_experts=num_physical_experts // binding.owner_layout.ep_size,
             )
             comm_class = AlltoAllCommImpl if binding.owner_layout.ep_size > 1 else AllGatherCommImpl
-            self.comm_methods[comm_key] = comm_class(execution_moe_config)
+            if use_mc2:
+                comm_class = MC2CommImpl
+            comm = comm_class(execution_moe_config)
+            if use_mc2:
+                # Uniform TP shards use x_active_mask in both dispatch and combine.
+                comm.token_dispatcher.global_bs = 0
+            self.comm_methods[comm_key] = comm
         return self.comm_methods[comm_key]
 
 
@@ -936,6 +1032,17 @@ def initialize_expert_offload(runner: NPUModelRunner) -> None:
     expert_offload_manager = ExpertOffloadManager()
     memory_allocated_before = torch.npu.memory_allocated(runner.device)
     expert_offload_manager.initialize(runner.model)
+    if expert_offload_manager.tp_size > 1:
+        # MC2 reads the current vLLM config in its dispatcher constructor.
+        # Build before warmup, outside graph capture and the first eager step.
+        from vllm.config import set_current_vllm_config
+
+        with set_current_vllm_config(runner.vllm_config):
+            for layer in runner.model.modules():
+                binding = getattr(layer, "_expert_offload_binding", None)
+                if binding is not None:
+                    count = binding.owner_layout.ep_size * binding.num_slots
+                    expert_offload_manager.get_comm(binding, layer.moe_config, count, use_mc2=True)
     expert_offload_manager.initialize_distributed()
     expert_offload_manager.initialize_dspark_expert_pool(runner)
     runner.model._expert_offload_manager = expert_offload_manager

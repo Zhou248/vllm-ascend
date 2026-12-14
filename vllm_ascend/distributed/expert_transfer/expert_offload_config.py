@@ -217,8 +217,8 @@ def validate_expert_offload_config(
                 "global_sharded eager offload requires TP>1 with DP=1 or TP=1 with DP>1; "
                 "use host_storage.mode=local for a single worker"
             )
-        if not vllm_config.model_config.enforce_eager:
-            raise ValueError("global_sharded expert offload currently requires enforce_eager=True")
+        if topology.data_parallel_size > 1 and not vllm_config.model_config.enforce_eager:
+            raise ValueError("DP-only global_sharded expert offload requires enforce_eager=True")
         if speculative_config is not None or pool_enabled:
             raise ValueError("global_sharded eager offload does not yet support speculative decoding or DSpark pools")
         if getattr(parallel_config, "enable_fault_tolerance", False):

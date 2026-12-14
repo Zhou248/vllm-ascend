@@ -152,6 +152,33 @@ def _run_rounds(binding, layer, manager, runtime, control, rank, size, use_dp):
                                        canonical[list(binding.slot_to_expert)])
 
 
+def _verify_tp_graph_rounds(binding, layer, manager, runtime, rank, size):
+    # Native runtime double executes the stream callback synchronously.
+    # One fixed descriptor, changing real row counts and invalid padded IDs.
+    before = binding.lrc.layer_step(0)
+    observed = 0
+    for real in (0, 1, size, 1):
+        manager.prepare_cache_observation(real, has_prefill=False)
+        manager.prepare_eager_batch(num_tokens=999, has_prefill=True, is_dummy=False)
+        logical = torch.tensor([[rank * 6 + 4, rank * 6 + 5] if rank < real else [-999, 999]])
+        weights = torch.tensor([[0.6, 0.4]])
+        view, ids, scores, _ = binding.prepare_tp_graph(layer, logical, weights)
+        observed += real
+        assert binding.lrc.layer_step(0) == before + observed
+        assert view.ascend_mc2_mask.tolist() == [rank < real]
+        assert view.ascend_expert_map.numel() == size * binding.num_slots
+        assert view.global_redundant_expert_num == 0
+        assert view.ascend_expert_map[rank * 2 : rank * 2 + 2].tolist() == [0, 1]
+        if rank < real:
+            mapping = runtime.previous[binding.layer_name].log2phy
+            assert ids.tolist() == [[mapping[e] for e in logical[0].tolist()]]
+            torch.testing.assert_close(scores, weights)
+        else:
+            assert ids.tolist() == [[0, 0]]
+            assert scores.tolist() == [[0.0, 0.0]]
+        _verify_native_rows(binding, view, binding.slot_to_expert)
+
+
 def _verify_failed_round(binding, layer, manager, runtime, rank, size, use_dp):
     old_slots = binding.slot_to_expert
     old_global = runtime.previous[binding.layer_name]
@@ -205,6 +232,8 @@ def test_eager_ep_real_processes(expert_factory, manager_factory, native_runtime
             runtime = EagerExpertCoordinator.bootstrap([binding], control)
             manager.eager_coordinator = runtime
             _run_rounds(binding, layer, manager, runtime, control, rank, size, use_dp)
+            if not use_dp:
+                _verify_tp_graph_rounds(binding, layer, manager, runtime, rank, size)
             _verify_failed_round(binding, layer, manager, runtime, rank, size, use_dp)
             shards = list(runtime.shards)
             manager.shutdown()
@@ -277,7 +306,7 @@ def test_only_global_offload_requires_dp_coordination():
                                                                   host_storage={"mode": "global_sharded"})))
 
 
-def test_global_offload_selects_alltoall_before_prepare(monkeypatch):
+def test_global_offload_without_active_batch_uses_alltoall(monkeypatch):
     from vllm_ascend import ascend_forward_context as afc
 
     monkeypatch.setattr(afc, "is_moe_model", lambda _: True)
@@ -353,6 +382,7 @@ def test_runtime_control_preserves_actual_ep_rank_order(monkeypatch, tp, dp):
     ranks = [2 + 3 * index for index in range(size)]
     ep = SimpleNamespace(world_size=size, rank_in_group=size - 1, ranks=ranks)
     monkeypatch.setattr(parallel, "get_ep_group", lambda: ep)
+    monkeypatch.setattr("vllm_ascend.distributed.parallel_state.get_mc2_group", lambda: ep)
     monkeypatch.setattr(parallel, "get_tp_group", lambda: SimpleNamespace(ranks=ranks if tp > 1 else [ranks[-1]]))
     group = object()
     create = Mock(return_value=group)
@@ -374,7 +404,7 @@ def test_runtime_control_preserves_actual_ep_rank_order(monkeypatch, tp, dp):
     destroy.assert_called_once_with(group)
 
 
-@pytest.mark.parametrize("mismatch", ["owner_size", "owner_rank", "tp_order"])
+@pytest.mark.parametrize("mismatch", ["owner_size", "owner_rank", "tp_order", "mc2_order"])
 def test_runtime_control_rejects_native_ownership_or_tp_order_mismatch(monkeypatch, mismatch):
     from unittest.mock import Mock
 
@@ -388,6 +418,10 @@ def test_runtime_control_rejects_native_ownership_or_tp_order_mismatch(monkeypat
     ))
     monkeypatch.setattr(parallel, "get_tp_group",
                         lambda: SimpleNamespace(ranks=list(reversed(ranks)) if mismatch == "tp_order" else ranks, ))
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.parallel_state.get_mc2_group",
+        lambda: SimpleNamespace(ranks=ranks[::-1] if mismatch == "mc2_order" else ranks),
+    )
     create = Mock()
     monkeypatch.setattr(dist, "new_group", create)
     binding = SimpleNamespace(

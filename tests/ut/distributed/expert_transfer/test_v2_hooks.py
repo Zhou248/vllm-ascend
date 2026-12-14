@@ -129,6 +129,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
 
 def test_load_preserves_parent_contract_and_accounts_pool_memory(load_hook_class, warmups):
     manager = Mock()
+    manager.tp_size = 1
     manager.initialize.side_effect = lambda _model: warmups.nz_warmup.join_nz_warm_thread.assert_called_once()
     runner, events = make_runner(load_hook_class, manager=manager)
     with patch(
@@ -320,7 +321,9 @@ def test_offload_layer_preserves_native_resolution_and_draft(quant_methods, monk
 
 def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
     original_comm, slot_comm, view = object(), object(), object()
-    context = SimpleNamespace(moe_comm_method=original_comm)
+    from vllm_ascend.ascend_forward_context import MoECommType
+
+    context = SimpleNamespace(moe_comm_method=original_comm, moe_comm_type=MoECommType.MC2)
     logical, physical = torch.tensor([[4, 5]]), torch.tensor([[0, 1]])
     logical_weights = torch.ones(1, 2)
     execution_weights = torch.zeros_like(logical_weights)
@@ -339,13 +342,13 @@ def test_quantized_execution_uses_slot_weights_ids_and_comm(load_hook_class):
         "ExpertOffloadMoEMethod",
         {"apply"},
         Parent,
-        {"_EXTRA_CTX": context},
+        {"_EXTRA_CTX": context, "MoECommType": MoECommType},
     )
     binding = Mock()
     binding.prepare.return_value = view, physical, execution_weights, slot_comm
     layer = SimpleNamespace(_expert_offload_binding=binding)
     assert cls().apply(layer, x, logical_weights, logical) is x
-    binding.prepare.assert_called_once_with(layer, logical, logical_weights)
+    binding.prepare.assert_called_once_with(layer, logical, logical_weights, use_mc2=True)
     assert context.moe_comm_method is original_comm
 
 
