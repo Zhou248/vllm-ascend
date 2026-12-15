@@ -64,11 +64,22 @@ offload configuration conflicts remain unsupported.
    dummy workload distributed and clamps invalid padding IDs. Finalize removes
    TP padding.
 
-Source mappings are not pinned tensors. One pinned byte buffer per worker is
-bounded by the largest native field of one expert. The correctness path copies
-mapped bytes into this staging buffer and waits for each DMA before reusing it.
-It preserves NZ padding and packed scales and does not register all shared pages.
-This intentionally favors bounded, observable lifetime over transfer throughput.
+Source mappings are not pinned tensors. On NPU, each worker owns two pinned
+staging banks. Each bank holds twice the largest complete native expert bundle,
+rounded up to 64 bytes per expert; the total budget is four aligned bundles.
+One persistent packing thread and one native helper split the bytes of the same
+bank, completing both halves before H2D submission. While that bank transfers,
+the packing thread fills the next bank. An event protects each bank against
+reuse, and the load stream drains before READY publication or source release.
+Native batching reduces Python/native crossings while retaining descriptor and
+allocation boundaries; it does not combine all fields into one DMA operation.
+Copies preserve physical NZ padding and packed scales without registering all
+shared pages. CPU execution retains the existing transport.
+
+The native helper builds once at coordinator initialization through the PyTorch
+C++ extension loader and requires a C++17 compiler, Ninja, torch-npu headers and
+the matching CANN runtime (`libascendcl.so`). Build/load failures are surfaced;
+there is no silent fallback. No new configuration keys are introduced.
 
 A failed in-place load may already have overwritten resident bytes. All workers
 fail the round without committing a new map; the coordinator becomes unusable

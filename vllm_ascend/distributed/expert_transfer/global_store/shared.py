@@ -63,7 +63,7 @@ class MappedExpertShard:
             os.ftruncate(fd, size)
             region = mmap.mmap(fd, size, access=mmap.ACCESS_WRITE)
             descriptor = SharedShardDescriptor(
-                layer_key, store.owner_layout, f'/proc/{os.getpid()}/fd/{fd}', size, tuple(fields)
+                layer_key, store.owner_layout, f"/proc/{os.getpid()}/fd/{fd}", size, tuple(fields)
             )
             mapped = cls(descriptor, fd, region)
             for name, item in mapped.prepared.items():
@@ -107,8 +107,9 @@ class MappedExpertShard:
 
 
 class StagedExpertSourceProvider(GlobalExpertSourceProvider):
-    """Mapped native bytes plus one explicitly owned, bounded pinned staging row."""
+    """Mapped bytes and coordinator-owned staging, optionally using native batches."""
 
-    def __init__(self, directory, staging):
+    def __init__(self, directory, staging, batch_transfer=None):
         super().__init__(directory)
         self.staging = staging
+        self.batch_transfer = batch_transfer

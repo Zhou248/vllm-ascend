@@ -19,6 +19,7 @@ from .global_store.directory import CanonicalExpertDirectory
 from .global_store.provider import LocalExpertSourceProvider
 from .global_store.shared import MappedExpertShard, StagedExpertSourceProvider
 from .multi_card_planner import ExpertResidency
+from .staged_transfer import StagedExpertTransfer, staging_bytes
 
 CONTROL_TIMEOUT = timedelta(seconds=300)
 NS_PER_MS = 1_000_000
@@ -135,6 +136,7 @@ class EagerExpertCoordinator:
         self.shards = []
         self.previous = {}
         self.staging = None
+        self.batch_transfer = None
         self.failed = False
         self.log_transfer_wait = self.bindings[0].log_transfer_wait
         self.wait_stats = TransferWaitStats(control.size) if self.log_transfer_wait and control.rank == 0 else None
@@ -175,9 +177,18 @@ class EagerExpertCoordinator:
         if any(item != (identity, specs) for item in self.control.gather("bootstrap", (identity, specs))):
             raise ValueError("eager offload requires identical configuration and one container/PID namespace")
         size = max(item.expert_bytes for binding in self.bindings for item in binding.host_store.prepared.values())
+        use_batch = self.bindings[0].device.type == "npu"
+        if use_batch:
+            size = staging_bytes(
+                max(
+                    sum(item.expert_bytes for item in binding.host_store.prepared.values()) for binding in self.bindings
+                )
+            )
         self.staging = torch.empty(
             size, dtype=torch.uint8, device="cpu", pin_memory=self.bindings[0].device.type == "npu"
         )
+        if use_batch:
+            self.batch_transfer = StagedExpertTransfer(self.staging)
         for binding in self.bindings:
             local = None
             failure = None
@@ -207,7 +218,7 @@ class EagerExpertCoordinator:
                         self.shards.append(shard)
                     directory.publish(binding.layer_key, shard)
                 directory.seal()
-                provider = StagedExpertSourceProvider(directory, self.staging)
+                provider = StagedExpertSourceProvider(directory, self.staging, self.batch_transfer)
                 binding.set_source_provider(provider)
             except Exception as exc:
                 failure = self._failure(exc)
@@ -220,7 +231,7 @@ class EagerExpertCoordinator:
             )
 
     def _failure(self, exc):
-        return f'rank={self.control.rank}: {type(exc).__name__}: {exc}'
+        return f"rank={self.control.rank}: {type(exc).__name__}: {exc}"
 
     def prepare(self, binding, layer, topk_ids, topk_weights, *, use_mc2=False):
         if self.failed:
@@ -301,9 +312,7 @@ class EagerExpertCoordinator:
                 raise ValueError("invalid real DP row count for MC2 descriptor")
             start = self.control.rank * rows if tp > 1 else 0
             real_rows = max(0, min(rows, real_tokens - start))
-            snapshot = RankRoutingSnapshot.from_cpu(
-                self.control.rank, ids, num_tokens=real_rows, router_scores=scores
-            )
+            snapshot = RankRoutingSnapshot.from_cpu(self.control.rank, ids, num_tokens=real_rows, router_scores=scores)
             if any(not 0 <= eid < binding.num_experts for row in snapshot.topk_ids for eid in row):
                 raise ValueError("real routes contain an invalid logical expert")
         except Exception as exc:
@@ -368,6 +377,10 @@ class EagerExpertCoordinator:
         return weights, real_rows, use_full
 
     def close(self):
+        # Drain both banks before releasing any canonical source mappings.
+        if self.batch_transfer is not None:
+            self.batch_transfer.close()
+            self.batch_transfer = None
         for binding in self.bindings:
             binding.source_provider = LocalExpertSourceProvider(binding.host_store, binding.layer_key)
             binding.host_store.prepared.clear()

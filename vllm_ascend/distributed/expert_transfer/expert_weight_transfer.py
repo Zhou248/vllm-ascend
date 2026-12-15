@@ -43,14 +43,25 @@ class TorchExpertTransfer:
 
             staging = getattr(provider, "staging", None)
             copy_parameters = TorchExpertTransfer._copy_parameters(
-                provider, destination_weights, expert_loads, resident_weights, resident_loads,
+                provider,
+                destination_weights,
+                expert_loads,
+                resident_weights,
+                resident_loads,
                 require_pinned=staging is None,
             )
             if staging is not None and (
-                staging.device.type != "cpu" or staging.dtype != torch.uint8
-                or not staging.is_contiguous() or not staging.is_pinned() or not staging.numel()
+                staging.device.type != "cpu"
+                or staging.dtype != torch.uint8
+                or not staging.is_contiguous()
+                or not staging.is_pinned()
+                or not staging.numel()
             ):
                 raise ValueError("shared expert H2D requires an owned contiguous pinned uint8 staging buffer")
+            batch_transfer = getattr(provider, "batch_transfer", None)
+            if batch_transfer is not None:
+                batch_transfer.copy(copy_parameters, stream if stream is not None else torch.npu.current_stream(device))
+                return
             synchronize = stream is None
             stream = stream if stream is not None else torch.npu.current_stream(device)
             try:
