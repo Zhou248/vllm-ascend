@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
-import ctypes
-
 import torch
 
 from .global_store.provider import ExpertSourceProvider, LocalExpertSourceProvider
@@ -41,44 +39,31 @@ class TorchExpertTransfer:
             # Keep ACL optional for disabled offload and CPU-only tests.
             import acl  # type: ignore[import-not-found]
 
-            staging = getattr(provider, "staging", None)
+            batch_transfer = getattr(provider, "batch_transfer", None)
             copy_parameters = TorchExpertTransfer._copy_parameters(
                 provider,
                 destination_weights,
                 expert_loads,
                 resident_weights,
                 resident_loads,
-                require_pinned=staging is None,
+                require_pinned=batch_transfer is None,
             )
-            if staging is not None and (
-                staging.device.type != "cpu"
-                or staging.dtype != torch.uint8
-                or not staging.is_contiguous()
-                or not staging.is_pinned()
-                or not staging.numel()
-            ):
-                raise ValueError("shared expert H2D requires an owned contiguous pinned uint8 staging buffer")
-            batch_transfer = getattr(provider, "batch_transfer", None)
             if batch_transfer is not None:
+                staging = batch_transfer.staging
+                if (
+                    staging.device.type != "cpu"
+                    or staging.dtype != torch.uint8
+                    or not staging.is_contiguous()
+                    or not staging.is_pinned()
+                    or not staging.numel()
+                ):
+                    raise ValueError("shared expert H2D requires an owned contiguous pinned uint8 staging buffer")
                 batch_transfer.copy(copy_parameters, stream if stream is not None else torch.npu.current_stream(device))
                 return
             synchronize = stream is None
             stream = stream if stream is not None else torch.npu.current_stream(device)
             try:
                 for dst_ptr, src_ptr, expert_bytes, direction in copy_parameters:
-                    if staging is not None and direction == ACL_MEMCPY_HOST_TO_DEVICE:
-                        # Complete each DMA before reusing this single bounded row.
-                        # Copies remain raw physical bytes, including NZ padding.
-                        for offset in range(0, expert_bytes, staging.numel()):
-                            size = min(staging.numel(), expert_bytes - offset)
-                            ctypes.memmove(staging.data_ptr(), src_ptr + offset, size)
-                            error = acl.rt.memcpy_async(
-                                dst_ptr + offset, size, staging.data_ptr(), size, direction, stream.npu_stream
-                            )
-                            if error:
-                                raise RuntimeError(f"asynchronous staged expert copy failed: ACL error {error}")
-                            stream.synchronize()
-                        continue
                     error = acl.rt.memcpy_async(
                         dst_ptr, expert_bytes, src_ptr, expert_bytes, direction, stream.npu_stream
                     )

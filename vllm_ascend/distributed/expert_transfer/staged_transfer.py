@@ -1,32 +1,51 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded two-bank H2D pipeline with two resident CPU packing threads."""
+"""Bounded two-bank H2D pipeline with four resident CPU packing threads."""
 
 from __future__ import annotations
 
 import ctypes
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
 
-BANK_COUNT = 2
-EXPERTS_PER_BANK = 2
+PACK_THREADS = 4  # Keep in sync with batch_copy.cpp.
+BANK_COUNT = 2  # One bank for CPU packing while the other is in flight.
 STAGING_ALIGNMENT = 64
 HOST_TO_DEVICE = 1
 DEVICE_TO_DEVICE = 3
 
 
-def staging_bytes(expert_bytes):
-    """Reserve two complete experts per bank, including physical field padding."""
+def staging_bytes(expert_bytes: int, experts_per_bank: int) -> int:
+    """Size both banks in units of the largest aligned native expert bundle."""
+    if type(experts_per_bank) is not int or experts_per_bank < 1:
+        raise ValueError("experts_per_bank must be a positive integer")
     if type(expert_bytes) is not int or expert_bytes <= 0:
         raise ValueError("staging requires a positive physical expert byte count")
     aligned = (expert_bytes + STAGING_ALIGNMENT - 1) // STAGING_ALIGNMENT * STAGING_ALIGNMENT
-    return BANK_COUNT * EXPERTS_PER_BANK * aligned
+    return BANK_COUNT * experts_per_bank * aligned
+
+
+class _PackStats(ctypes.Structure):
+    _fields_ = [
+        ("pack_ns", ctypes.c_int64),
+        ("start_ns", ctypes.c_int64 * PACK_THREADS),
+        ("copy_ns", ctypes.c_int64 * PACK_THREADS),
+        ("minor_faults", ctypes.c_int64 * PACK_THREADS),
+        ("cpu", ctypes.c_int64 * PACK_THREADS),
+    ]
+
+    @property
+    def h2h_ns(self):
+        # Wall time across concurrent copies, excluding setup and the completion barrier.
+        intervals = [(start, start + ns) for start, ns in zip(self.start_ns, self.copy_ns) if start]
+        return max(end for _, end in intervals) - min(start for start, _ in intervals)
 
 
 class NativeBatchCopy:
-    """Own a helper thread and the native batch ABI; no per-call thread creation."""
+    """Own three helper threads and the native batch ABI; no per-call thread creation."""
 
     def __init__(self, library=None):
         if library is None:
@@ -48,8 +67,17 @@ class NativeBatchCopy:
         pointer = ctypes.c_void_p
         library.expert_batch_create.restype = pointer
         library.expert_batch_destroy.argtypes = [pointer]
-        library.expert_batch_pack.argtypes = [pointer, pointer, pointer, pointer, ctypes.c_size_t]
-        library.expert_batch_pack.restype = ctypes.c_int
+        library.expert_batch_thread_ids.argtypes = [pointer, ctypes.POINTER(ctypes.c_int64), ctypes.c_size_t]
+        library.expert_batch_thread_ids.restype = ctypes.c_int
+        library.expert_batch_pack_v2.argtypes = [
+            pointer,
+            pointer,
+            pointer,
+            pointer,
+            ctypes.c_size_t,
+            ctypes.POINTER(_PackStats),
+        ]
+        library.expert_batch_pack_v2.restype = ctypes.c_int
         library.expert_batch_submit.argtypes = [pointer, pointer, pointer, pointer, pointer, ctypes.c_size_t, pointer]
         library.expert_batch_submit.restype = ctypes.c_int
         self.context = library.expert_batch_create()
@@ -61,14 +89,22 @@ class NativeBatchCopy:
         pointers = ctypes.c_size_t * len(copies)
         return pointers(*(c[1] for c in copies)), pointers(*(c[0] for c in copies)), pointers(*(c[2] for c in copies))
 
-    def fill(self, address, copies):
+    def thread_ids(self) -> tuple[int, ...]:
+        ids = (ctypes.c_int64 * PACK_THREADS)()
+        if self.library.expert_batch_thread_ids(self.context, ids, PACK_THREADS):
+            return ()
+        return tuple(ids)
+
+    def fill(self, address, copies, collect_stats=False):
         offset = 0
         spans = []
         for _, source, size, _ in copies:
             spans.append((address + offset, source, size))
             offset += size
-        if self.library.expert_batch_pack(self.context, *self._arrays(spans), len(spans)):
+        stats = _PackStats() if collect_stats else None
+        if self.library.expert_batch_pack_v2(self.context, *self._arrays(spans), len(spans), stats):
             raise RuntimeError("Native expert bank packing failed")
+        return stats
 
     def submit(self, copies, stream):
         kinds = (ctypes.c_int * len(copies))(*(c[3] for c in copies))
@@ -115,11 +151,14 @@ def plan_batches(parameters, capacity):
 class StagedExpertTransfer:
     """Coordinator-owned banks; serialize transfers and retire DMA before reuse."""
 
-    def __init__(self, staging, native=None):
+    def __init__(self, staging, native=None, *, rank=0, log_h2h_stats=False):
         if staging.numel() % (BANK_COUNT * STAGING_ALIGNMENT):
             raise ValueError("staging must contain two equally sized aligned banks")
         if not staging.numel():
             raise ValueError("staging must not be empty")
+        self.rank = rank
+        self.log_h2h_stats = log_h2h_stats
+        self.fill_sequence = 0
         self.staging = staging
         self.capacity = staging.numel() // BANK_COUNT
         self.native = native if native is not None else NativeBatchCopy()
@@ -132,7 +171,7 @@ class StagedExpertTransfer:
         try:
             self.events = [torch.npu.Event() for _ in range(BANK_COUNT)]
             self.packer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="expert-bank-fill")
-            self.packer.submit(lambda: None).result()
+            self.thread_ids = self.packer.submit(self.native.thread_ids).result()
         except BaseException:
             if self.packer is not None:
                 self.packer.shutdown(wait=True)
@@ -151,6 +190,7 @@ class StagedExpertTransfer:
             self.stream = stream
             pending = None
             index = 0
+            records = [] if self.log_h2h_stats else None
             try:
                 with torch.npu.stream(stream):
                     for staged, batch in plans:
@@ -160,14 +200,16 @@ class StagedExpertTransfer:
                         bank = index % BANK_COUNT
                         address = self.staging.data_ptr() + bank * self.capacity
                         if pending is None:
-                            pending = self.packer.submit(self.native.fill, address, batch)
-                        pending.result()
+                            pending = self.packer.submit(self.native.fill, address, batch, self.log_h2h_stats)
+                        stats = pending.result()
                         pending = None
                         offset = 0
                         copies = []
                         for target, _, size, direction in batch:
                             copies.append((target, address + offset, size, direction))
                             offset += size
+                        if records is not None:
+                            records.append((bank, offset, stats))
                         self.native.submit(copies, stream)
                         self.events[bank].record(stream)
                         self.in_flight[bank] = True
@@ -179,7 +221,10 @@ class StagedExpertTransfer:
                                 self.events[other].synchronize()
                                 self.in_flight[other] = False
                             pending = self.packer.submit(
-                                self.native.fill, self.staging.data_ptr() + other * self.capacity, fills[index]
+                                self.native.fill,
+                                self.staging.data_ptr() + other * self.capacity,
+                                fills[index],
+                                self.log_h2h_stats,
                             )
             except BaseException:
                 self.failed = True
@@ -197,6 +242,24 @@ class StagedExpertTransfer:
                         raise
                     self.in_flight = [False] * BANK_COUNT
 
+            # Avoid logging between DMA submissions or inside the timed region.
+            if records:
+                for bank, nbytes, stats in records:
+                    self.fill_sequence += 1
+                    logging.getLogger("vllm").info(
+                        "expert_h2h rank=%d seq=%d bank=%d bytes=%d h2h_us=%.3f pack_us=%.3f "
+                        "copy_us=%s minor_faults=%s cpu=%s",
+                        self.rank,
+                        self.fill_sequence,
+                        bank,
+                        nbytes,
+                        stats.h2h_ns / 1000,
+                        stats.pack_ns / 1000,
+                        [ns / 1000 for ns in stats.copy_ns],
+                        list(stats.minor_faults),
+                        list(stats.cpu),
+                    )
+
     def close(self):
         with self.lock:
             if self.closed:
@@ -205,4 +268,5 @@ class StagedExpertTransfer:
                 self.stream.synchronize()
             self.packer.shutdown(wait=True)
             self.native.close()
+            self.thread_ids = ()
             self.closed = True

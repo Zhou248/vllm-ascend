@@ -1289,6 +1289,51 @@ class TestCpuBindingSupplemental(unittest.TestCase):
         self.assertEqual(calls, ["build_cpu_pools"])
 
 
+class TestH2HBinding(unittest.TestCase):
+    @staticmethod
+    def sibling_list(path):
+        # Siblings need not have adjacent logical CPU IDs.
+        cpu = int(path.parents[1].name[3:])
+        return f"{cpu % 8},{cpu % 8 + 8}"
+
+    def test_physical_core_selection(self):
+        with patch.object(cpu_binding_module.Path, "read_text", self.sibling_list):
+            split = cpu_binding_module._split_h2h_cpus
+            self.assertEqual(split(list(range(16)), 4), ([0, 1, 2, 3, 8, 9, 10, 11], [4, 5, 6, 7]))
+            self.assertEqual(split([1, 2, 3, 4, 9], 4), ([1, 2, 3, 4, 9], [1, 2, 3, 4]))
+            self.assertEqual(split([1, 2, 3, 9], 4), ([1, 2, 3, 9], []))
+
+    def test_bind_after_worker_mask_and_restore_if_partial(self):
+        alloc = make_cpu_alloc()
+        alloc.assign_main = {0: list(range(16))}
+        alloc.h2h_tids = (201, 202, 203, 204)
+        applied = []
+
+        def set_mask(tid, mask):
+            applied.append((tid, mask))
+
+        with (
+            patch.object(cpu_binding_module.Path, "read_text", self.sibling_list),
+            patch.object(cpu_binding_module.Path, "is_dir", return_value=True),
+            patch.object(alloc, "bind", side_effect=lambda pid, cpus, all_threads: applied.append(cpus)),
+            patch.object(cpu_binding_module.os, "sched_setaffinity", side_effect=set_mask, create=True),
+            patch.object(cpu_binding_module.os, "sched_getaffinity", side_effect=[{4}, {5}, {6}, {7}], create=True),
+        ):
+            alloc.bind_ascend_950_threads()
+        self.assertEqual(applied, [[0, 1, 2, 3, 8, 9, 10, 11], (201, {4}), (202, {5}), (203, {6}), (204, {7})])
+
+        with (
+            patch.object(cpu_binding_module.Path, "read_text", self.sibling_list),
+            patch.object(cpu_binding_module.Path, "is_dir", return_value=True),
+            patch.object(alloc, "bind") as bind,
+            patch.object(cpu_binding_module.os, "sched_setaffinity", side_effect=[None, OSError()], create=True),
+            patch.object(cpu_binding_module.os, "sched_getaffinity", return_value={4}, create=True),
+        ):
+            alloc.bind_ascend_950_threads()
+        self.assertEqual(bind.call_count, 2)
+        self.assertEqual(bind.call_args.args[1:], (list(range(16)), True))
+
+
 class TestBindingSwitch(unittest.TestCase):
     @patch("vllm_ascend.cpu_binding.platform.machine")
     def test_is_arm_cpu(self, mock_machine):

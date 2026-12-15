@@ -65,12 +65,49 @@ offload configuration conflicts remain unsupported.
    TP padding.
 
 Source mappings are not pinned tensors. On NPU, each worker owns two pinned
-staging banks. Each bank holds twice the largest complete native expert bundle,
-rounded up to 64 bytes per expert; the total budget is four aligned bundles.
-One persistent packing thread and one native helper split the bytes of the same
-bank, completing both halves before H2D submission. While that bank transfers,
-the packing thread fills the next bank. An event protects each bank against
-reuse, and the load stream drains before READY publication or source release.
+staging banks, independent of TP size. Let `B` be the largest sum of physical
+field sizes for one expert across layers, rounded up to a multiple of 64 bytes.
+Each worker reserves `2 * experts_per_bank * B` bytes. The positive integer
+`expert_offload_config.experts_per_bank` defaults to `2` and must match across
+ranks. It controls byte capacity, so a batch can span fields and expert IDs.
+Setting it to `1` still uses both banks. Local copies bypass staging.
+One persistent packing thread and three native helpers split each bank along
+64-byte cache lines. All four finish before H2D submission. While that bank
+transfers, the same threads pack the next bank. An event protects each bank
+against reuse, and the load stream drains before READY publication or source
+release.
+
+At bootstrap the worker resolves the physical NPU and intersects its topology
+CPU list with the calling thread's allowed CPUs. Devices sharing a list use
+separate slices when each can retain at least four CPUs. The packing threads
+inherit this affinity. Pinned allocation and the owner's first writes to shared
+pages run under the same temporary mask. The original mask is restored after
+each scope. If topology is unavailable or fewer than four local CPUs are
+allowed, packing retains the existing affinity. Memory placement is best effort.
+The staging code does not migrate existing pages.
+
+During NPU bootstrap, each rank prefaults every peer mapping once with
+Linux `MADV_POPULATE_READ`, falling back to one read per page when the
+advice is unavailable. This moves first-access work to startup and adds
+page-table memory in each process. It preserves the shared physical bytes.
+The startup log reports `peer_prefault_bytes`, `prefault_ms` and
+`fallback_shards`. Pages can still be reclaimed later.
+
+On Ascend 950 with CPU binding enabled, the final worker binding after graph
+capture takes precedence over the initial mask. The four H2H threads use
+distinct physical cores from the worker's final CPU pool. When at least eight
+physical cores are available, the other threads in this worker avoid those
+four cores and their SMT siblings. With four through seven cores the worker
+keeps its full pool and the four copies share it with other work. If fewer
+than four cores are available or binding fails, the worker keeps its normal
+affinity. Check `packing_cpus` in the startup log for the final masks in
+the same thread order as the per-fill statistics.
+
+`expert_offload_config.log_h2h_stats` enables per-fill diagnostics on each
+rank. The native copy path samples a steady clock and Linux
+`getrusage(RUSAGE_THREAD)` only when enabled. Logs are emitted after the
+stream drains so formatting stays outside the overlap window.
+
 Native batching reduces Python/native crossings while retaining descriptor and
 allocation boundaries; it does not combine all fields into one DMA operation.
 Copies preserve physical NZ padding and packed scales without registering all
@@ -79,7 +116,7 @@ shared pages. CPU execution retains the existing transport.
 The native helper builds once at coordinator initialization through the PyTorch
 C++ extension loader and requires a C++17 compiler, Ninja, torch-npu headers and
 the matching CANN runtime (`libascendcl.so`). Build/load failures are surfaced;
-there is no silent fallback. No new configuration keys are introduced.
+there is no silent fallback.
 
 A failed in-place load may already have overwritten resident bytes. All workers
 fail the round without committing a new map; the coordinator becomes unusable
@@ -90,8 +127,7 @@ is released; there is no shared path cleanup or global service configuration.
 
 ## Configuration
 
-Use the existing typed additional config; no new environment variables or runtime
-configuration keys are introduced. `num_device_experts` remains slots per worker.
+Use the typed additional config. `num_device_experts` remains slots per worker.
 Require `top_k <= P*S < E` and `E % P == 0`, with linear native EP placement and
 expert-internal TP=1. Enable `--enable-expert-parallel`. DP-only runs require
 `--enforce-eager`. TP-only runs support both eager and FULL decode.

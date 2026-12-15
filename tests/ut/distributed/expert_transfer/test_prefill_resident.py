@@ -190,6 +190,24 @@ def test_failed_prefill_transfer_invalidates_previous_owner(
         torch.testing.assert_close(result[name].float(), expected[name].float())
 
 
+def test_local_copy_ignores_staging_capacity(expert_factory, manager_factory, native_runtime):
+    layer, _ = expert_factory(experts_per_bank=4)
+    manager = manager_factory(layer)
+    manager.initialize_distributed()
+    assert manager.eager_coordinator is None
+    binding = layer._expert_offload_binding
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    native_runtime.calls.clear()
+    native_runtime.allocations.clear()
+    manager.full_pool.load_layer(binding)
+    assert not native_runtime.allocations
+    assert native_runtime.calls[-1] == "sync"
+    assert {direction for direction, _ in native_runtime.calls[:-1]} == {
+        ACL_MEMCPY_HOST_TO_DEVICE,
+        ACL_MEMCPY_DEVICE_TO_DEVICE,
+    }
+
+
 def test_prefill_coalesces_only_contiguous_slots_within_each_source_chunk(native_runtime):
     physical = torch.arange(7 * 2 * 6, dtype=torch.float32).reshape(7, 2, 6)
     chunks = [part.contiguous().view(torch.uint8).reshape(len(part), -1).clone() for part in physical.split(3)]

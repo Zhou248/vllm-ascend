@@ -3,6 +3,9 @@
 
 import ctypes
 import importlib.util
+import logging
+import mmap
+import os
 import random
 import shutil
 import subprocess
@@ -135,11 +138,19 @@ def test_native_batch_submission_preserves_raw_bytes(native):
 @pytest.mark.parametrize("size", [0, -1, True, 1.5])
 def test_staging_size_rejects_invalid_experts(size):
     with pytest.raises(ValueError):
-        mod.staging_bytes(size)
+        mod.staging_bytes(size, 2)
+    with pytest.raises(ValueError, match="experts_per_bank"):
+        mod.staging_bytes(128, size)
+
+
+@pytest.mark.parametrize("count", [1, 2, 4])
+def test_staging_capacity_keeps_two_banks(count):
+    assert mod.BANK_COUNT == 2
+    assert mod.staging_bytes(65, count) == 2 * count * 128
 
 
 def test_staging_budget_and_plan_boundaries():
-    assert mod.staging_bytes(13369344) == 53477376
+    assert mod.staging_bytes(13369344, 2) == 53477376
     plans = mod.plan_batches([(2000, 1000, 300, 1), (5000, 4000, 20, 3), (8000, 7000, 7, 1)], 128)
     assert plans == [
         (True, ((2000, 1000, 128, 1),)),
@@ -245,3 +256,58 @@ def test_event_record_failure_drains_partial_dma(pipeline, monkeypatch):
         pipeline.copy([(ctypes.addressof(target), ctypes.addressof(source), 256, 1)], stream)
     assert target.raw[:128] == source.raw[:128]
     assert stream.completed == len(stream.pending)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux RUSAGE_THREAD and anonymous mappings")
+def test_four_copy_threads_measure_each_fill(native):
+    size = 256 * mmap.PAGESIZE
+    source = ctypes.create_string_buffer(b"x" * size)
+    copies = [(0, ctypes.addressof(source), size, 1)]
+    with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as destination:
+        destination.madvise(mmap.MADV_NOHUGEPAGE)
+        address = ctypes.addressof(ctypes.c_char.from_buffer(destination))
+        cold = native.fill(address, copies, True)
+        warm = native.fill(address, copies, True)
+        assert destination[:] == source.raw[:size]
+        for stats in (cold, warm):
+            assert len(stats.copy_ns) == 4
+            assert min(stats.copy_ns) > 0
+            assert all(cpu >= 0 for cpu in stats.cpu)
+            assert max(stats.copy_ns) <= stats.h2h_ns <= stats.pack_ns
+        # First write faults in each worker's own quarter of the destination.
+        assert all(count >= 64 for count in cold.minor_faults)
+        assert all(0 <= b < a for a, b in zip(cold.minor_faults, warm.minor_faults))
+        assert native.fill(address, copies) is None
+
+
+def test_h2h_stats_per_fill_only(pipeline, monkeypatch):
+    source = ctypes.create_string_buffer(b"x" * 300)
+    target = ctypes.create_string_buffer(300)
+    stream = DeferredStream()
+    records = []
+    monkeypatch.setattr(
+        logging.getLogger("vllm"), "info", lambda msg, *args: records.append((stream.syncs, msg % args))
+    )
+    params = [(ctypes.addressof(target), ctypes.addressof(source), 300, 1)]
+    pipeline.copy(params, stream)
+    assert not records
+    pipeline.log_h2h_stats = True
+    pipeline.rank = 1
+    pipeline.copy(params, stream)
+    pipeline.copy([(ctypes.addressof(target), ctypes.addressof(source), 300, 3)], stream)
+    assert len(records) == 3
+    for index, (syncs, line) in enumerate(records):
+        assert syncs == 2
+        assert f"rank=1 seq={index + 1} bank={index % 2} bytes={min(128, 300 - 128 * index)} " in line
+        assert all(key in line for key in ("h2h_us=", "pack_us=", "copy_us=", "minor_faults=", "cpu="))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native Linux thread IDs")
+def test_packing_thread_ids_include_packer_and_helpers(pipeline):
+    ids = pipeline.thread_ids
+    assert len(ids) == len(set(ids)) == mod.PACK_THREADS
+    assert ids[0] == pipeline.packer.submit(mod.threading.get_native_id).result()
+    assert mod.threading.get_native_id() not in ids
+    assert all(os.path.isdir(f"/proc/self/task/{tid}") for tid in ids)
+    pipeline.close()
+    assert pipeline.thread_ids == ()

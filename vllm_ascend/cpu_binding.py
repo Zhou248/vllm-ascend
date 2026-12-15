@@ -5,6 +5,7 @@ import platform
 import shutil
 import subprocess
 from collections import defaultdict
+from pathlib import Path
 
 import psutil
 import regex as re
@@ -187,8 +188,12 @@ class DeviceInfo:
         raise RuntimeError("Can not found specific 'Cpus_allowed_list' in the '/proc/self/status' file.")
 
     def parse_topo_affinity(self) -> dict[int, list[int]]:
-        affinity: dict[int, list[int]] = {}
         affinity_message, _ = execute_command(["npu-smi", "info", "-t", "topo"])
+        return self.parse_topo_output(affinity_message)
+
+    @classmethod
+    def parse_topo_output(cls, affinity_message: str) -> dict[int, list[int]]:
+        affinity: dict[int, list[int]] = {}
         for line in affinity_message.splitlines():
             if line.startswith("NPU"):
                 parts = line.split()
@@ -196,12 +201,34 @@ class DeviceInfo:
                 if not npu_match:
                     continue
                 last_part = parts[-1]
-                if self.is_cpu_list(last_part):
-                    affinity[int(npu_match.group(1))] = self.expand_cpu_list(last_part)
+                if cls.is_cpu_list(last_part):
+                    affinity[int(npu_match.group(1))] = cls.expand_cpu_list(last_part)
         return affinity
 
 
+def _split_h2h_cpus(cpus: list[int], count: int) -> tuple[list[int], list[int]]:
+    """Use one logical CPU per physical core, within this worker's final pool."""
+    groups: dict[str, list[int]] = defaultdict(list)
+    for cpu in sorted(cpus):
+        siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+        if not DeviceInfo.is_cpu_list(siblings) or cpu not in DeviceInfo.expand_cpu_list(siblings):
+            raise ValueError(f"Invalid SMT topology for CPU {cpu}")
+        groups[siblings].append(cpu)
+    if len(groups) < count:
+        return cpus, []
+    dedicated = list(groups.values())[-count:]
+    # Leave at least half of the cores for the non-copy work. On smaller
+    # allocations keep the worker pool intact while separating the four copies.
+    worker = cpus
+    if len(groups) >= 2 * count:
+        reserved = {cpu for group in dedicated for cpu in group}
+        worker = [cpu for cpu in cpus if cpu not in reserved]
+    return worker, [group[0] for group in dedicated]
+
+
 class CpuAlloc:
+    h2h_tids: tuple[int, ...] = ()
+
     def __init__(self, rank_id: int, npu_id: int):
         self.rank_id = rank_id
         self.device_info: DeviceInfo = DeviceInfo()
@@ -688,7 +715,37 @@ class CpuAlloc:
 
     def bind_ascend_950_threads(self) -> None:
         main_pid = str(psutil.Process().pid)
-        self.bind(main_pid, self.assign_main[self.current_npu], True)
+        cpus = self.assign_main[self.current_npu]
+        tids = self.h2h_tids
+        if not tids:
+            self.bind(main_pid, cpus, True)
+            return
+
+        try:
+            if len(set(tids)) != len(tids) or not all(Path(f"/proc/self/task/{tid}").is_dir() for tid in tids):
+                raise ValueError("H2H threads must be distinct live threads of this worker")
+            worker, packing = _split_h2h_cpus(cpus, len(tids))
+            if not packing:
+                raise ValueError("insufficient physical cores in worker CPU pool")
+            # taskset -a covers every existing thread, so the per-TID masks must be applied last.
+            self.bind(main_pid, worker, True)
+            for tid, cpu in zip(tids, packing):
+                os.sched_setaffinity(tid, {cpu})
+                if os.sched_getaffinity(tid) != {cpu}:
+                    raise RuntimeError(f"H2H thread {tid} did not bind to CPU {cpu}")
+        except (OSError, ValueError, RuntimeError) as exc:
+            # Undo partial per-thread binding and return all cores to the worker.
+            self.bind(main_pid, cpus, True)
+            logger.warning("Expert H2H rank=%d using full worker CPU pool: %s", self.rank_id, exc)
+            return
+        logger.info(
+            "Expert H2H rank=%d NPU=%d worker_cpus=%s packing_cpus=%s tids=%s",
+            self.rank_id,
+            self.current_npu,
+            worker,
+            packing,
+            tids,
+        )
 
     def bind_npu_irq(self) -> None:
         if not self._reserve_irq_cpus():
@@ -795,9 +852,12 @@ class CpuAlloc:
         self.bind_npu_irq()
 
 
-def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True) -> None:
+def bind_cpus(
+    rank_id: int, npu_id: int, *, migrate_memory: bool = True, h2h_tids: tuple[int, ...] = ()
+) -> None:
     if not is_arm_cpu():
         logger.info("CPU binding skipped: non-ARM CPU detected.")
         return
     binder = CpuAlloc(rank_id, npu_id=npu_id)
+    binder.h2h_tids = h2h_tids
     binder.run_all(migrate_memory=migrate_memory)

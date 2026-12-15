@@ -203,6 +203,31 @@ def _verify_tp_graph_rounds(binding, layer, manager, runtime, rank, size):
         _verify_native_rows(binding, view, binding.slot_to_expert)
 
 
+def _verify_tp2_staging(expert_factory, kind, rank):
+    layer, _ = expert_factory(kind, experts=12, ep_size=2, ep_rank=rank, experts_per_bank=1)
+    binding = layer._expert_offload_binding
+    binding.initialize_storage(layer)
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    expert_bytes = sum(item.expert_bytes for item in binding.host_store.prepared.values())
+    binding.device = SimpleNamespace(type="npu")
+    module = "vllm_ascend.distributed.expert_transfer.staged_transfer"
+    with patch(f"{module}.NativeBatchCopy") as native, patch.object(torch.npu, "Event", create=True):
+        runtime = EagerExpertCoordinator.bootstrap([binding], ExpertOffloadControl(dist.group.WORLD))
+        try:
+            transfer = runtime.batch_transfer
+            assert transfer.capacity == (expert_bytes + 63) // 64 * 64
+            assert transfer.staging.numel() == 2 * transfer.capacity
+            # Two remote experts must use both banks even at the minimum capacity.
+            start = (1 - rank) * binding.num_owned_experts
+            binding.materialize_resident((start, start + 1), ((start, 0), (start + 1, 1)))
+            base = transfer.staging.data_ptr()
+            addresses = [call.args[0] for call in native.return_value.fill.call_args_list]
+            assert addresses == [base, base + transfer.capacity]
+            assert native.return_value.submit.call_count == 2
+        finally:
+            runtime.close()
+
+
 def _verify_tp2_dspark(expert_factory, manager_factory, kind, rank, *, log_wait):
     # K=5 plus the anchor. One request can replay the two-request graph,
     # leaving rank 1 entirely padded while both ranks still load experts.
@@ -315,6 +340,7 @@ def test_eager_ep_real_processes(expert_factory, manager_factory, native_runtime
             manager = None
             assert all(shard.fd is None and shard.region is None for shard in shards)
             if size == 2 and not use_dp:
+                _verify_tp2_staging(expert_factory, kind, rank)
                 _verify_tp2_dspark(expert_factory, manager_factory, kind, rank, log_wait=True)
                 module = "vllm_ascend.distributed.expert_transfer.eager_coordinator"
                 with patch(f"{module}.monotonic_ns") as clock, patch(f"{module}.logger.info") as log:

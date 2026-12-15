@@ -99,10 +99,22 @@ required. Other distributed runtime combinations remain guarded.
 | `num_device_experts` | int or null | `null` | Required when enabled; a positive number of resident slots **per layer per EP worker**. It is never a global capacity. In the runnable single-worker path, `top_k <= num_device_experts < num_experts`. |
 | `host_storage` | object | `{"mode":"local"}` | Typed canonical Host ownership configuration. Unknown nested keys are rejected. |
 | `host_storage.mode` | `"local"` or `"global_sharded"` | `"local"` | `local` keeps existing single-worker ownership. `global_sharded` defines one fixed canonical owner shard per EP worker, requires enabled offload, explicit EP and uniform linear placement; supports TP>1/DP1 (eager or FULL decode) or TP1/DP>1 (eager) in one container. |
+| `experts_per_bank` | int | `2` | Positive integer. Sets the byte capacity of each of two pinned staging banks per `global_sharded` NPU worker, in units of the largest 64-byte-aligned expert bundle. A value of `1` keeps both banks. Ignored in `local` mode. |
 | `balance_transfers` | bool | `false` | Requires `global_sharded`. Place missing experts on ranks with the fewest new copies this layer, breaking ties by route count and rank. Existing hits stay in place. The default prioritizes route count. |
+| `log_h2h_stats` | bool | `false` | Requires `global_sharded`. Log per-bank H2H time and per-thread minor page faults on each NPU rank at INFO level. Independent of `log_transfer_wait`. |
 | `log_transfer_wait` | bool | `false` | Requires `global_sharded`. Enable cumulative READY wait statistics and INFO logs on EP rank 0 independently of `balance_transfers`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+
+With `log_h2h_stats=true`, each `expert_h2h` record describes one staging
+bank fill. `h2h_us` spans the first copy start through the last copy end.
+`pack_us` includes native dispatch and worker synchronization. Both exclude
+Python queueing and H2D. The four entries of `copy_us`, `minor_faults`, and
+`cpu` correspond to the packer followed by the three helpers. Faults are
+per-thread deltas over the copy and can originate from either memory range.
+An unavailable counter or CPU is reported as `-1`. Small tails under 256 bytes
+use only the packer. Unused slots report zero time and faults and CPU `-1`.
+Enable this only for diagnosis because per-fill logging can perturb latency.
 
 With `log_transfer_wait=true`, EP rank 0 reports cumulative
 `[EXPERT-OFFLOAD-WAIT]` metrics during multi-worker resident decode.
@@ -154,6 +166,7 @@ The distributed topology contract can be inspected in unit tests using:
   "expert_offload_config": {
     "enabled": true,
     "num_device_experts": 32,
+    "experts_per_bank": 2,
     "host_storage": {"mode": "global_sharded"}
   }
 }

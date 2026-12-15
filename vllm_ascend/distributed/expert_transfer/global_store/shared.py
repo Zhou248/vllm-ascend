@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import mmap
 import os
 from dataclasses import dataclass
@@ -13,6 +14,10 @@ from ..expert_offload_utils import PreparedExpertTensor
 from .owner import ExpertOwnerLayout
 from .provider import GlobalExpertSourceProvider
 from .types import ExpertLayerKey, NativeExpertLayout
+
+
+# Linux UAPI (asm-generic/mman-common.h). Python 3.12 may omit the constant.
+_MADV_POPULATE_READ = getattr(mmap, "MADV_POPULATE_READ", 22)
 
 
 @dataclass(frozen=True)
@@ -47,7 +52,7 @@ class MappedExpertShard:
             raise ValueError("shared canonical fields must be nonempty and disjoint")
 
     @classmethod
-    def publish(cls, layer_key, store):
+    def publish(cls, layer_key, store, *, local_touch=False):
         fields = []
         size = 0
         for name, item in store.prepared.items():
@@ -68,7 +73,16 @@ class MappedExpertShard:
             mapped = cls(descriptor, fd, region)
             for name, item in mapped.prepared.items():
                 for row, expert_id in enumerate(store.owner_layout.expert_ids):
-                    item.data[row].copy_(store.source(expert_id, name).byte_view)
+                    source = store.source(expert_id, name)
+                    if local_touch:
+                        # Keep first writes on the affinity-scoped owner thread, outside
+                        # PyTorch's process-wide intra-op pool. Both spans are CPU bytes.
+                        target = item.source_span(row)
+                        if source.nbytes != target.nbytes:
+                            raise ValueError("canonical expert byte counts differ")
+                        ctypes.memmove(target.data_ptr, source.data_ptr, source.nbytes)
+                    else:
+                        item.data[row].copy_(source.byte_view)
             return mapped
         except BaseException:
             if region is not None:
@@ -93,6 +107,19 @@ class MappedExpertShard:
             os.close(fd)
             raise
 
+    def prefault_read(self) -> bool:
+        """Populate this process's peer PTEs without writing the private mapping."""
+        try:
+            self.region.madvise(_MADV_POPULATE_READ)
+            return True
+        except (AttributeError, OSError, ValueError):
+            # Older kernels or restricted containers may reject the advice.
+            # Read one byte per page, including any partial last page, without
+            # materializing the shard or triggering a private copy on write.
+            for offset in range(0, len(self.region), mmap.PAGESIZE):
+                _ = self.region[offset]
+            return False
+
     def source(self, expert_id, name):
         return self.prepared[name].source_span(self.owner_layout.local_row(expert_id))
 
@@ -107,9 +134,8 @@ class MappedExpertShard:
 
 
 class StagedExpertSourceProvider(GlobalExpertSourceProvider):
-    """Mapped bytes and coordinator-owned staging, optionally using native batches."""
+    """Mapped bytes with the coordinator's double-buffered NPU transfer."""
 
-    def __init__(self, directory, staging, batch_transfer=None):
+    def __init__(self, directory, batch_transfer):
         super().__init__(directory)
-        self.staging = staging
         self.batch_transfer = batch_transfer

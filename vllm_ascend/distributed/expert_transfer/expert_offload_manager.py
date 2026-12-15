@@ -253,6 +253,8 @@ class LayerOffloadBinding:
         self.num_slots = expert_offload_config.num_device_experts
         self.balance_transfers = expert_offload_config.balance_transfers
         self.log_transfer_wait = expert_offload_config.log_transfer_wait
+        self.log_h2h_stats = expert_offload_config.log_h2h_stats
+        self.experts_per_bank = expert_offload_config.experts_per_bank
         self.top_k = layer.top_k
         self.device = torch.device(layer.moe_config.device)
         self.adapter = MXFPExpertAdapter(layer, quant_scheme)

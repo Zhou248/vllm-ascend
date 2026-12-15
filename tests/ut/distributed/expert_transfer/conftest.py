@@ -70,6 +70,8 @@ def expert_factory(load_hook_class, monkeypatch):
         use_dp=False,
         balance_transfers=False,
         log_transfer_wait=False,
+        log_h2h_stats=False,
+        experts_per_bank=2,
         model_id="test-model",
         layer_name="model.layers.0.mlp.experts",
         **cache_options,
@@ -133,6 +135,8 @@ def expert_factory(load_hook_class, monkeypatch):
                 num_device_experts=slots,
                 balance_transfers=balance_transfers,
                 log_transfer_wait=log_transfer_wait,
+                log_h2h_stats=log_h2h_stats,
+                experts_per_bank=experts_per_bank,
                 host_storage={"mode": "global_sharded" if ep_size > 1 else "local"},
             ),
             topology=(

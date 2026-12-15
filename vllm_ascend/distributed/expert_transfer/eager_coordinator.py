@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 import socket
+import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from time import monotonic_ns
@@ -12,17 +14,69 @@ from time import monotonic_ns
 import torch
 import torch.distributed as dist
 from vllm.logger import logger
+from vllm.platforms import current_platform
+
+from vllm_ascend.cpu_binding import DeviceInfo
 
 from .expert_offload_utils import ExpertWeightView
 from .global_routing import RankRoutingSnapshot
 from .global_store.directory import CanonicalExpertDirectory
-from .global_store.provider import LocalExpertSourceProvider
+from .global_store.provider import GlobalExpertSourceProvider, LocalExpertSourceProvider
 from .global_store.shared import MappedExpertShard, StagedExpertSourceProvider
 from .multi_card_planner import ExpertResidency
-from .staged_transfer import StagedExpertTransfer, staging_bytes
+from .staged_transfer import PACK_THREADS, StagedExpertTransfer, staging_bytes
 
 CONTROL_TIMEOUT = timedelta(seconds=300)
 NS_PER_MS = 1_000_000
+TOPO_TIMEOUT_SECONDS = 5
+
+
+def _staging_cpus(npu, topology, allowed):
+    """Split a shared NUMA CPU list consistently, even with reordered visible devices."""
+    local = set(topology.get(npu, ()))
+    available = sorted(local & allowed)
+    if len(available) < PACK_THREADS:
+        return set()
+    peers = sorted(device for device, cpus in topology.items() if set(cpus) == local)
+    if len(available) < PACK_THREADS * len(peers):
+        return set(available)
+    i = peers.index(npu)
+    return set(available[i * len(available) // len(peers) : (i + 1) * len(available) // len(peers)])
+
+
+def _resolve_staging_cpus(device):
+    try:
+        ordinal = device.index if device.index is not None else torch.npu.current_device()
+        npu = current_platform.visible_device_id_to_physical_device_id(ordinal)
+        output = subprocess.check_output(
+            ["npu-smi", "info", "-t", "topo"], text=True, timeout=TOPO_TIMEOUT_SECONDS, stderr=subprocess.DEVNULL
+        )
+        cpus = _staging_cpus(npu, DeviceInfo.parse_topo_output(output), os.sched_getaffinity(0))
+    except (AttributeError, ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        logger.warning("Expert H2H using inherited CPU affinity: %s", exc)
+        return set()
+    if not cpus:
+        logger.warning("Expert H2H using inherited CPU affinity for NPU %d: insufficient local CPUs", npu)
+    return cpus
+
+
+@contextmanager
+def _staging_affinity(cpus):
+    # Only the calling Linux thread changes its mask. New packing threads inherit it.
+    previous = None
+    if cpus:
+        try:
+            allowed = os.sched_getaffinity(0)
+            if cpus < allowed:
+                os.sched_setaffinity(0, cpus)
+                previous = allowed
+        except OSError as exc:
+            logger.warning("Cannot set expert H2H affinity: %s", exc)
+    try:
+        yield
+    finally:
+        if previous is not None:
+            os.sched_setaffinity(0, previous)
 
 
 class TransferWaitStats:
@@ -135,7 +189,6 @@ class EagerExpertCoordinator:
         self.control = control
         self.shards = []
         self.previous = {}
-        self.staging = None
         self.batch_transfer = None
         self.failed = False
         self.log_transfer_wait = self.bindings[0].log_transfer_wait
@@ -164,6 +217,8 @@ class EagerExpertCoordinator:
                     binding.topology,
                     binding.balance_transfers,
                     binding.log_transfer_wait,
+                    binding.log_h2h_stats,
+                    binding.experts_per_bank,
                     binding.num_experts,
                     binding.num_slots,
                     binding.top_k,
@@ -176,24 +231,32 @@ class EagerExpertCoordinator:
         identity = (socket.gethostname(), os.stat("/proc/self/ns/pid").st_ino, os.stat("/proc/self/ns/mnt").st_ino)
         if any(item != (identity, specs) for item in self.control.gather("bootstrap", (identity, specs))):
             raise ValueError("eager offload requires identical configuration and one container/PID namespace")
-        size = max(item.expert_bytes for binding in self.bindings for item in binding.host_store.prepared.values())
-        use_batch = self.bindings[0].device.type == "npu"
-        if use_batch:
-            size = staging_bytes(
-                max(
-                    sum(item.expert_bytes for item in binding.host_store.prepared.values()) for binding in self.bindings
-                )
+        first = self.bindings[0]
+        cpus = set()
+        if first.device.type == "npu":
+            if any(binding.experts_per_bank != first.experts_per_bank for binding in self.bindings):
+                raise ValueError("layers sharing staging banks must use the same experts_per_bank")
+            expert_bytes = max(
+                sum(item.expert_bytes for item in binding.host_store.prepared.values()) for binding in self.bindings
             )
-        self.staging = torch.empty(
-            size, dtype=torch.uint8, device="cpu", pin_memory=self.bindings[0].device.type == "npu"
-        )
-        if use_batch:
-            self.batch_transfer = StagedExpertTransfer(self.staging)
+            size = staging_bytes(expert_bytes, first.experts_per_bank)
+            if any(binding.log_h2h_stats != first.log_h2h_stats for binding in self.bindings):
+                raise ValueError("layers sharing staging banks must use the same log_h2h_stats")
+            cpus = _resolve_staging_cpus(first.device)
+            with _staging_affinity(cpus):
+                if first.log_h2h_stats and cpus:
+                    logger.info("Expert H2H rank=%d allowed_cpus=%s", self.control.rank, sorted(cpus))
+                staging = torch.empty(size, dtype=torch.uint8, device="cpu", pin_memory=True)
+                self.batch_transfer = StagedExpertTransfer(
+                    staging, rank=self.control.rank, log_h2h_stats=first.log_h2h_stats
+                )
+        prefault_bytes = prefault_ns = fallback_shards = 0
         for binding in self.bindings:
             local = None
             failure = None
             try:
-                local = MappedExpertShard.publish(binding.layer_key, binding.host_store)
+                with _staging_affinity(cpus):
+                    local = MappedExpertShard.publish(binding.layer_key, binding.host_store, local_touch=bool(cpus))
                 self.shards.append(local)
             except Exception as exc:
                 failure = self._failure(exc)
@@ -216,9 +279,20 @@ class EagerExpertCoordinator:
                     shard = local if rank == self.control.rank else MappedExpertShard.open(descriptor)
                     if shard is not local:
                         self.shards.append(shard)
+                        if self.batch_transfer is not None:
+                            start = monotonic_ns()
+                            with _staging_affinity(cpus):
+                                if not shard.prefault_read():
+                                    fallback_shards += 1
+                            prefault_ns += monotonic_ns() - start
+                            prefault_bytes += descriptor.nbytes
                     directory.publish(binding.layer_key, shard)
                 directory.seal()
-                provider = StagedExpertSourceProvider(directory, self.staging, self.batch_transfer)
+                provider = (
+                    StagedExpertSourceProvider(directory, self.batch_transfer)
+                    if self.batch_transfer is not None
+                    else GlobalExpertSourceProvider(directory)
+                )
                 binding.set_source_provider(provider)
             except Exception as exc:
                 failure = self._failure(exc)
@@ -228,6 +302,15 @@ class EagerExpertCoordinator:
             binding.host_store.prepared = dict(local.prepared)
             self.previous[binding.layer_name] = ExpertResidency.from_owner_shards(
                 binding.layer_key, binding.num_experts, self.control.size, binding.num_slots
+            )
+
+        if prefault_bytes:
+            logger.info(
+                "Expert H2H rank=%d peer_prefault_bytes=%d prefault_ms=%.2f fallback_shards=%d",
+                self.control.rank,
+                prefault_bytes,
+                prefault_ns / NS_PER_MS,
+                fallback_shards,
             )
 
     def _failure(self, exc):
@@ -387,5 +470,4 @@ class EagerExpertCoordinator:
         for shard in reversed(self.shards):
             shard.close()
         self.shards.clear()
-        self.staging = None
         self.control.close()

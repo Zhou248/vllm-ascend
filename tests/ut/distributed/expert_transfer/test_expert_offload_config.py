@@ -22,6 +22,33 @@ def a5_hardware(monkeypatch):
     )
 
 
+def test_h2h_stats_requires_global_sharded_and_explicit_boolean():
+    assert not ExpertOffloadConfig().log_h2h_stats
+    with pytest.raises(ValueError, match="log_h2h_stats"):
+        ExpertOffloadConfig(enabled=True, num_device_experts=2, log_h2h_stats=True)
+    options = dict(enabled=True, num_device_experts=2, host_storage={"mode": "global_sharded"})
+    config = ExpertOffloadConfig(**options, log_h2h_stats=True)
+    assert config.log_h2h_stats and not config.log_transfer_wait
+    for invalid in ("true", 1, None):
+        with pytest.raises(ValueError, match="log_h2h_stats"):
+            ExpertOffloadConfig(**options, log_h2h_stats=invalid)
+
+
+def test_experts_per_bank_config():
+    assert ExpertOffloadConfig().experts_per_bank == 2
+    for count in (1, 4):
+        config = TypeAdapter(ExpertOffloadConfig).validate_python(
+            dict(enabled=True, num_device_experts=2, host_storage={"mode": "global_sharded"}, experts_per_bank=count)
+        )
+        assert config.experts_per_bank == count
+
+
+@pytest.mark.parametrize("count", [0, -1, True, 1.5, "2", None])
+def test_invalid_experts_per_bank(count):
+    with pytest.raises(ValueError, match="experts_per_bank"):
+        ExpertOffloadConfig(experts_per_bank=count)
+
+
 def make_configs():
     vc = SimpleNamespace(
         model_config=SimpleNamespace(

@@ -159,6 +159,14 @@ def get_manager(model: torch.nn.Module | None) -> ExpertOffloadManager | None:
     return cast("ExpertOffloadManager | None", getattr(model, "_expert_offload_manager", None))
 
 
+def packing_thread_ids(runner: NPUModelRunner) -> tuple[int, ...]:
+    """Only the active global-sharded NPU coordinator owns a staging pool."""
+    manager = get_manager(getattr(runner, "model", None))
+    coordinator = manager.eager_coordinator if manager is not None else None
+    transfer = coordinator.batch_transfer if coordinator is not None else None
+    return transfer.thread_ids if transfer is not None else ()
+
+
 def validate_loading(runner: NPUModelRunner, load_dummy_weights: bool) -> None:
     expert_offload_config = getattr(getattr(runner, "ascend_config", None), "expert_offload_config", None)
     if load_dummy_weights and expert_offload_config is not None and expert_offload_config.enabled:

@@ -593,11 +593,16 @@ class ExpertOffloadConfig:
     suffix_experts: int | None = None
     balance_transfers: bool = False
     log_transfer_wait: bool = False
+    log_h2h_stats: bool = Field(default=False, strict=True)
+    # Per-bank byte capacity in aligned expert bundles for global_sharded NPU transfers.
+    experts_per_bank: int = Field(default=2, ge=1, strict=True)
 
     @model_validator(mode="after")
     def _validate_capacity(self):
         if self.enabled and self.num_device_experts is None:
             raise ValueError("expert_offload_config.num_device_experts is required when enabled")
+        if self.log_h2h_stats and self.host_storage.mode != "global_sharded":
+            raise ValueError("expert_offload_config.log_h2h_stats requires global_sharded Host storage")
         if self.log_transfer_wait and self.host_storage.mode != "global_sharded":
             raise ValueError("expert_offload_config.log_transfer_wait requires global_sharded Host storage")
         if self.balance_transfers and self.host_storage.mode != "global_sharded":
