@@ -126,10 +126,13 @@ def plan_placement(
     previous: ExpertResidency,
     *,
     eviction_order: Sequence[int] | None = None,
+    balance_transfers: bool = False,
 ) -> Placement:
     """Place active experts using identical global inputs on every rank.
 
-    Counts determine admission and rank load. LRC supplies a coldest-first
+    Counts determine admission and compute load. With balance_transfers,
+    minimize new copies first, using compute load to break ties.
+    LRC supplies a coldest-first
     permutation of all logical experts, including last-used and ID tie breaks.
     Rank ties use rank ID; new routes use (-count, expert ID); empty slots use
     slot ID. No set/dict insertion order participates in a placement decision.
@@ -148,7 +151,7 @@ def plan_placement(
     active = sorted((eid for eid, count in enumerate(counts) if count), key=lambda eid: (-counts[eid], eid))
     capacity = previous.ep_size * previous.num_slots
     admitted, unassigned = active[:capacity], tuple(active[capacity:])
-    rank_of, rank_load = _assign_ranks(admitted, counts, previous)
+    rank_of, rank_load = _assign_ranks(admitted, counts, previous, balance_transfers)
     rows = []
     for rank in range(previous.ep_size):
         active_on_rank = [eid for eid in admitted if rank_of[eid] == rank]
@@ -158,11 +161,13 @@ def plan_placement(
 
 
 def _assign_ranks(
-    active: Sequence[int], counts: Sequence[int], previous: ExpertResidency
+    active: Sequence[int], counts: Sequence[int], previous: ExpertResidency, balance_transfers: bool
 ) -> tuple[dict[int, int], list[int]]:
     rank_of: dict[int, int] = {}
     rank_load = [0] * previous.ep_size
     rank_count = [0] * previous.ep_size
+    # All experts of this layer have equal native byte sizes. Hits cost no H2D.
+    rank_misses = [0] * previous.ep_size
     # Reserve all admitted cache hits before placing any miss. A heavy new
     # expert must not displace a later, lighter hit and cause another H2D.
     for eid in active:
@@ -176,7 +181,8 @@ def _assign_ranks(
         if eid in rank_of:
             continue
         candidates = [rank for rank in range(previous.ep_size) if rank_count[rank] < previous.num_slots]
-        rank = min(candidates, key=lambda candidate: (rank_load[candidate], candidate))
+        rank = min(candidates, key=lambda r: (rank_misses[r] if balance_transfers else 0, rank_load[r], r))
+        rank_misses[rank] += 1
         rank_of[eid] = rank
         rank_load[rank] += counts[eid]
         rank_count[rank] += 1

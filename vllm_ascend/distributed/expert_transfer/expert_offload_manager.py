@@ -251,6 +251,8 @@ class LayerOffloadBinding:
         self.num_experts = self.owner_layout.num_experts
         self.num_owned_experts = self.owner_layout.num_owned_experts
         self.num_slots = expert_offload_config.num_device_experts
+        self.balance_transfers = expert_offload_config.balance_transfers
+        self.log_transfer_wait = expert_offload_config.log_transfer_wait
         self.top_k = layer.top_k
         self.device = torch.device(layer.moe_config.device)
         self.adapter = MXFPExpertAdapter(layer, quant_scheme)
@@ -429,7 +431,9 @@ class LayerOffloadBinding:
         eviction_order = self.lrc.choose_victims(
             0, dict(enumerate(range(self.num_experts))), protected=set(), count=self.num_experts
         )
-        return plan_placement(routes.counts, previous, eviction_order=eviction_order)
+        return plan_placement(
+            routes.counts, previous, eviction_order=eviction_order, balance_transfers=self.balance_transfers
+        )
 
     def record_cache_stats(self, observed, previous_residents, loads: int, *, full_pool: bool = False) -> None:
         """Count unique actual experts; full-pool calls have separate accounting."""

@@ -5,6 +5,7 @@ import multiprocessing as mp
 import traceback
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -14,8 +15,31 @@ from vllm_ascend.ascend_config import ExpertOffloadConfig
 from vllm_ascend.distributed.expert_transfer.eager_coordinator import (
     EagerExpertCoordinator,
     ExpertOffloadControl,
+    TransferWaitStats,
 )
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import requires_dp_sync
+
+
+def test_transfer_wait_alternating_fast_rank_and_all_hits(monkeypatch):
+    stats = TransferWaitStats(2)
+    stats.record([(1_000_000, 0), (4_000_000, 3)])
+    stats.record([(12_500_000, 2), (12_000_000, 1)])
+    stats.record([(14_000_000, 0), (24_000_000, 0)])
+    assert stats.rounds == 3 and stats.transfer_rounds == 2
+    assert stats.loads == [2, 4]
+    assert stats.wait_ns == [3_000_000, 500_000]
+    logs = []
+    monkeypatch.setattr("vllm_ascend.distributed.expert_transfer.eager_coordinator.logger.info",
+                        lambda fmt, *args: logs.append(fmt % args))
+    stats.log(True)
+    assert "fast_rank_wait_total_ms=3.500" in logs[0]
+
+
+def test_transfer_wait_sums_each_early_rank():
+    stats = TransferWaitStats(3)
+    stats.record([(100, 1), (200, 2), (400, 3)])
+    stats.record([(500, 1), (500, 0), (500, 1)])
+    assert stats.wait_ns == [300, 200, 0]
 
 
 def _physical_signatures(binding, view, count):
@@ -179,10 +203,12 @@ def _verify_tp_graph_rounds(binding, layer, manager, runtime, rank, size):
         _verify_native_rows(binding, view, binding.slot_to_expert)
 
 
-def _verify_tp2_dspark(expert_factory, manager_factory, kind, rank):
+def _verify_tp2_dspark(expert_factory, manager_factory, kind, rank, *, log_wait):
     # K=5 plus the anchor. One request can replay the two-request graph,
     # leaving rank 1 entirely padded while both ranks still load experts.
-    layer, _ = expert_factory(kind, experts=96, top_k=6, slots=42, ep_size=2, ep_rank=rank)
+    layer, _ = expert_factory(
+        kind, experts=96, top_k=6, slots=42, ep_size=2, ep_rank=rank, balance_transfers=True, log_transfer_wait=log_wait
+    )
     manager = manager_factory(layer)
     manager.tp_verify_width = 6
     binding = layer._expert_offload_binding
@@ -206,6 +232,12 @@ def _verify_tp2_dspark(expert_factory, manager_factory, kind, rank):
                 view, ids, scores, _ = binding.prepare(layer, logical, weights, use_mc2=True)
             observed += real
             assert binding.lrc.layer_step(0) == observed
+            if log_wait and rank == 0:
+                assert runtime.wait_stats.rounds == step + 1
+                if step == 1:
+                    assert runtime.wait_stats.loads == [3, 3]
+            else:
+                assert runtime.wait_stats is None
             assert torch.equal(view.ascend_mc2_mask, active)
             mapping = torch.tensor(runtime.previous[binding.layer_name].log2phy)
             assert torch.equal(ids[active], mapping[logical[active]])
@@ -218,6 +250,7 @@ def _verify_tp2_dspark(expert_factory, manager_factory, kind, rank):
 
 
 def _verify_failed_round(binding, layer, manager, runtime, rank, size, use_dp):
+    old_rounds = runtime.wait_stats.rounds if rank == 0 else None
     old_slots = binding.slot_to_expert
     old_global = runtime.previous[binding.layer_name]
     resident_ids = {eid for row in old_global.per_rank_experts for eid in row}
@@ -236,6 +269,8 @@ def _verify_failed_round(binding, layer, manager, runtime, rank, size, use_dp):
     manager.prepare_eager_batch(num_tokens=1 if use_dp else size, has_prefill=False, is_dummy=False)
     with pytest.raises(RuntimeError, match="injected materialization failure"):
         binding.prepare(layer, ids, weights)
+    if rank == 0:
+        assert runtime.wait_stats.rounds == old_rounds
     assert binding.slot_to_expert == old_slots
     assert runtime.previous[binding.layer_name] == old_global
     with pytest.raises(RuntimeError, match="partially overwritten"):
@@ -262,7 +297,9 @@ def test_eager_ep_real_processes(expert_factory, manager_factory, native_runtime
                 world_size=size,
                 timeout=timedelta(seconds=45),
             )
-            layer, _ = expert_factory(kind, experts=6 * size, ep_size=size, ep_rank=rank, use_dp=use_dp)
+            layer, _ = expert_factory(
+                kind, experts=6 * size, ep_size=size, ep_rank=rank, use_dp=use_dp, log_transfer_wait=True
+            )
             manager = manager_factory(layer)
             binding = layer._expert_offload_binding
             binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
@@ -278,7 +315,12 @@ def test_eager_ep_real_processes(expert_factory, manager_factory, native_runtime
             manager = None
             assert all(shard.fd is None and shard.region is None for shard in shards)
             if size == 2 and not use_dp:
-                _verify_tp2_dspark(expert_factory, manager_factory, kind, rank)
+                _verify_tp2_dspark(expert_factory, manager_factory, kind, rank, log_wait=True)
+                module = "vllm_ascend.distributed.expert_transfer.eager_coordinator"
+                with patch(f"{module}.monotonic_ns") as clock, patch(f"{module}.logger.info") as log:
+                    _verify_tp2_dspark(expert_factory, manager_factory, kind, rank, log_wait=False)
+                    clock.assert_not_called()
+                    log.assert_not_called()
             queue.put((rank, None))
         except BaseException:
             queue.put((rank, traceback.format_exc()))

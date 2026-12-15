@@ -7,9 +7,11 @@ import os
 import socket
 from dataclasses import dataclass
 from datetime import timedelta
+from time import monotonic_ns
 
 import torch
 import torch.distributed as dist
+from vllm.logger import logger
 
 from .expert_offload_utils import ExpertWeightView
 from .global_routing import RankRoutingSnapshot
@@ -19,6 +21,39 @@ from .global_store.shared import MappedExpertShard, StagedExpertSourceProvider
 from .multi_card_planner import ExpertResidency
 
 CONTROL_TIMEOUT = timedelta(seconds=300)
+NS_PER_MS = 1_000_000
+
+
+class TransferWaitStats:
+    """Cumulative READY arrival skew for one EP group on one host."""
+
+    def __init__(self, size: int):
+        self.rounds = 0
+        self.transfer_rounds = 0
+        self.loads = [0] * size
+        self.wait_ns = [0] * size
+
+    def record(self, arrivals: list[tuple[int, int]]) -> None:
+        self.rounds += 1
+        if not any(loads for _, loads in arrivals):
+            return
+        self.transfer_rounds += 1
+        last_ready = max(timestamp for timestamp, _ in arrivals)
+        for rank, (timestamp, loads) in enumerate(arrivals):
+            self.loads[rank] += loads
+            self.wait_ns[rank] += last_ready - timestamp
+
+    def log(self, balance_transfers: bool) -> None:
+        logger.info(
+            "[EXPERT-OFFLOAD-WAIT] balance_transfers=%s resident_rounds=%d transfer_rounds=%d "
+            "loads_per_rank=%s wait_ms_per_rank=%s fast_rank_wait_total_ms=%.3f",
+            balance_transfers,
+            self.rounds,
+            self.transfer_rounds,
+            tuple(self.loads),
+            tuple(round(value / NS_PER_MS, 3) for value in self.wait_ns),
+            sum(self.wait_ns) / NS_PER_MS,
+        )
 
 
 @dataclass(frozen=True)
@@ -71,11 +106,19 @@ class ExpertOffloadControl:
             raise
         return [item[2] for item in gathered]
 
-    def check(self, stage, failure=None):
-        failures = [value for value in self.gather(stage, failure) if value is not None]
+    def check(self, stage, failure=None, *, payload=None):
+        # Keep the original failure-only packet when wait logging is disabled.
+        if payload is None:
+            failures = [error for error in self.gather(stage, failure) if error is not None]
+            values = None
+        else:
+            results = self.gather(stage, (failure, payload))
+            failures = [error for error, _ in results if error is not None]
+            values = [value for _, value in results]
         if failures:
             self.failed = True
             raise RuntimeError("expert materialization failed: " + "; ".join(failures))
+        return values
 
     def close(self):
         if self.owns_group:
@@ -93,6 +136,8 @@ class EagerExpertCoordinator:
         self.previous = {}
         self.staging = None
         self.failed = False
+        self.log_transfer_wait = self.bindings[0].log_transfer_wait
+        self.wait_stats = TransferWaitStats(control.size) if self.log_transfer_wait and control.rank == 0 else None
 
     @classmethod
     def bootstrap(cls, bindings, control=None):
@@ -115,6 +160,8 @@ class EagerExpertCoordinator:
                 (
                     binding.layer_key,
                     binding.topology,
+                    binding.balance_transfers,
+                    binding.log_transfer_wait,
                     binding.num_experts,
                     binding.num_slots,
                     binding.top_k,
@@ -293,24 +340,31 @@ class EagerExpertCoordinator:
         if errors or any(item[1:] != proposals[0][1:] for item in proposals):
             raise RuntimeError("global expert plans disagree or failed: " + "; ".join(errors))
         weights = None
+        loads = ()
         failure = None
         try:
             if use_full:
                 weights, _ = manager.full_pool.load_layer(binding)
                 manager.full_pool.drain()
             else:
-                binding.materialize_resident(
-                    placement.per_rank_experts[self.control.rank], placement.local_loads(self.control.rank)
-                )
+                loads = placement.local_loads(self.control.rank)
+                binding.materialize_resident(placement.per_rank_experts[self.control.rank], loads)
                 weights = binding.resident
         except Exception as exc:
             failure = self._failure(exc)
         # Idle and zero-miss ranks must participate, before any map publication.
-        self.control.check(("ready", binding.layer_key), failure)
+        # Same-host workers share the monotonic clock. Timestamp after the DMA
+        # fence, before the existing READY gather, excluding its collective cost.
+        arrival = (monotonic_ns(), len(loads)) if self.log_transfer_wait and not use_full else None
+        arrivals = self.control.check(("ready", binding.layer_key), failure, payload=arrival)
         if not use_full:
             binding.commit_resident(placement.per_rank_experts[self.control.rank])
             self.previous[binding.layer_name] = placement.residency
             binding.mapping.update_global(placement.log2phy)
+            if self.wait_stats is not None and any(item.topk_ids for item in snapshots):
+                self.wait_stats.record(arrivals)
+                if binding is self.bindings[-1]:
+                    self.wait_stats.log(binding.balance_transfers)
         return weights, real_rows, use_full
 
     def close(self):

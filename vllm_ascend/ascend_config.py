@@ -591,11 +591,17 @@ class ExpertOffloadConfig:
     # Protected positions include the anchor; suffix experts may be zero.
     protected_positions: int | None = None
     suffix_experts: int | None = None
+    balance_transfers: bool = False
+    log_transfer_wait: bool = False
 
     @model_validator(mode="after")
     def _validate_capacity(self):
         if self.enabled and self.num_device_experts is None:
             raise ValueError("expert_offload_config.num_device_experts is required when enabled")
+        if self.log_transfer_wait and self.host_storage.mode != "global_sharded":
+            raise ValueError("expert_offload_config.log_transfer_wait requires global_sharded Host storage")
+        if self.balance_transfers and self.host_storage.mode != "global_sharded":
+            raise ValueError("expert_offload_config.balance_transfers requires global_sharded Host storage")
         if self.host_storage.mode == "global_sharded" and not self.enabled:
             raise ValueError("expert_offload_config.host_storage.mode=global_sharded requires enabled expert offload")
         return self

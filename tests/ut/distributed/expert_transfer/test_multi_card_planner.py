@@ -26,6 +26,26 @@ def test_load_aware_cold_start_and_stable_ties():
     assert tied.unassigned == (4, 5, 6, 7)
 
 
+def test_balance_transfers_prioritizes_misses_over_route_load():
+    previous = ExpertResidency(LAYER_KEY, 12, ((0, 1, 2, 3), (6, 7, 8, 9)))
+    counts = [100, 0, 0, 0, 4, 3, 0, 0, 0, 0, 2, 1]
+    baseline = plan_placement(counts, previous)
+    assert [len(baseline.local_loads(r)) for r in range(2)] == [0, 4]
+    plan = plan_placement(counts, previous, balance_transfers=True)
+    assert [len(plan.local_loads(r)) for r in range(2)] == [2, 2]
+    assert plan.log2phy[0] == 0
+    assert plan.per_rank_load == (104, 6)
+    assert plan == plan_placement(counts, previous, balance_transfers=True)
+
+
+def test_balance_transfers_respects_protected_slots():
+    previous = ExpertResidency(LAYER_KEY, 12, ((0, 1, 2), (6, 7, 8)))
+    plan = plan_placement([1] * 6 + [0] * 6, previous, balance_transfers=True)
+    assert plan.per_rank_experts == ((0, 1, 2), (3, 4, 5))
+    assert not plan.local_loads(0)
+    assert len(plan.local_loads(1)) == 3
+
+
 def test_reserve_all_active_hits_before_heavy_misses():
     previous = ExpertResidency(LAYER_KEY, 8, ((0, 1), (4, 5)))
     # Both light hits must stay on rank 0 even though misses sort first.

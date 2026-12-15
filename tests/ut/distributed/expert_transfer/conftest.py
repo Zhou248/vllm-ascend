@@ -68,6 +68,8 @@ def expert_factory(load_hook_class, monkeypatch):
         ep_size=1,
         ep_rank=0,
         use_dp=False,
+        balance_transfers=False,
+        log_transfer_wait=False,
         model_id="test-model",
         layer_name="model.layers.0.mlp.experts",
         **cache_options,
@@ -129,6 +131,8 @@ def expert_factory(load_hook_class, monkeypatch):
             ExpertOffloadConfig(
                 enabled=True,
                 num_device_experts=slots,
+                balance_transfers=balance_transfers,
+                log_transfer_wait=log_transfer_wait,
                 host_storage={"mode": "global_sharded" if ep_size > 1 else "local"},
             ),
             topology=(

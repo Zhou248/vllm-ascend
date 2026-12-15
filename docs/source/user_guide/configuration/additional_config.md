@@ -99,8 +99,15 @@ required. Other distributed runtime combinations remain guarded.
 | `num_device_experts` | int or null | `null` | Required when enabled; a positive number of resident slots **per layer per EP worker**. It is never a global capacity. In the runnable single-worker path, `top_k <= num_device_experts < num_experts`. |
 | `host_storage` | object | `{"mode":"local"}` | Typed canonical Host ownership configuration. Unknown nested keys are rejected. |
 | `host_storage.mode` | `"local"` or `"global_sharded"` | `"local"` | `local` keeps existing single-worker ownership. `global_sharded` defines one fixed canonical owner shard per EP worker, requires enabled offload, explicit EP and uniform linear placement; supports TP>1/DP1 (eager or FULL decode) or TP1/DP>1 (eager) in one container. |
+| `balance_transfers` | bool | `false` | Requires `global_sharded`. Place missing experts on ranks with the fewest new copies this layer, breaking ties by route count and rank. Existing hits stay in place. The default prioritizes route count. |
+| `log_transfer_wait` | bool | `false` | Requires `global_sharded`. Enable cumulative READY wait statistics and INFO logs on EP rank 0 independently of `balance_transfers`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+
+With `log_transfer_wait=true`, EP rank 0 reports cumulative
+`[EXPERT-OFFLOAD-WAIT]` metrics during multi-worker resident decode.
+See [transfer wait accounting](../../developer_guide/Design_Documents/expert_offload_planning.md#transfer-wait-accounting)
+for scope and units.
 
 Existing configurations remain valid without `host_storage`. For ordinary
 single-worker offload with native routing:

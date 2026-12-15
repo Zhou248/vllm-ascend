@@ -16,7 +16,8 @@ Implemented components:
 | `multi_card_planner.py` | Immutable global residency, load-aware assignment, stable slots, exact local misses |
 | `LayerOffloadBinding.plan_global_expert_loads` | Validate committed inputs, observe current LRC, return a proposal without weight or map writes |
 
-No user-facing additional config key or environment variable is introduced.
+The optional `expert_offload_config.balance_transfers` flag applies to
+`global_sharded` execution and defaults to false.
 See [topology](expert_offload_topology.md) and
 [canonical storage](expert_offload_storage.md) for the previous contracts.
 
@@ -104,7 +105,12 @@ workers compute the same proposal:
 3. Reserve rank and slot for every admitted expert already resident. Reserve all
    such hits before assigning any miss.
 4. Assign new experts in the sorted order to a rank with remaining capacity,
-   minimizing `(admitted route load, rank ID)`.
+   minimizing `(admitted route load, rank ID)` by default. With
+   `balance_transfers=true`, minimize `(new copies, admitted route load, rank ID)`.
+   Each missing expert costs the same number of bytes within a layer. Two ranks
+   with sufficient available slots differ by at most one copy per round. A
+   rank with many protected hits can run out of slots earlier. This policy
+   trades potential compute imbalance for a shorter transfer phase.
 5. Retain previous inactive residents until space is needed. Fill the lowest empty
    slot first; otherwise evict the coldest nonactive resident according to the
    current LRC ordering.
@@ -122,6 +128,34 @@ It retains the target LRC's score precision and last-used/ID ties, rather than
 reimplementing the old source policy. New miss order is route-count/ID order;
 the LRC order controls eviction. The original single-worker eager/graph
 `plan_expert_loads` path remains unchanged.
+
+## Transfer wait accounting
+
+Set `expert_offload_config.log_transfer_wait=true` to enable measurement
+with either placement policy in `global_sharded` mode. The default is false.
+When disabled, workers skip clock reads and statistics and use the original
+failure-only READY packet.
+
+When enabled, EP rank 0 emits one cumulative `[EXPERT-OFFLOAD-WAIT]` line at the last
+registered layer of a resident forward. The counters start at coordinator
+creation. Subtract snapshots at the boundaries of a measurement window.
+
+- `resident_rounds` counts committed layer calls with real routes in eager
+  or FULL replay. Full-owner prefill, overflow, empty rounds and failures
+  are excluded. `transfer_rounds` counts those with at least one global miss.
+- `loads_per_rank` counts changed expert slots in EP rank order.
+- For a transfer round, each worker timestamps its arrival after materialization
+  (including staged copy completion) and before the existing READY gather.
+  Same-container workers share the host monotonic clock. The gather carries
+  timestamps and load counts, including those from workers with zero misses.
+- `wait_ms_per_rank` accumulates `max(ready_ns) - ready_ns[rank]` in milliseconds
+  over transfer rounds. `fast_rank_wait_total_ms` sums these per-rank waits.
+  With two ranks this is the sum of absolute READY differences, even if the
+  faster rank changes. With more ranks it measures aggregate idle rank-time.
+
+The skew includes host scheduling, staging and differences in when workers
+exit planning. It excludes the READY collective duration. Compare it with
+end-to-end latency, throughput and total loads when evaluating the policy.
 
 ## Proposal, observation and commit are separate
 

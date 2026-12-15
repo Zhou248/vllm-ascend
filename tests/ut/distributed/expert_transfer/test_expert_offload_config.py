@@ -214,6 +214,39 @@ def test_cache_tuning_is_not_public_config(field, value):
         TypeAdapter(ExpertOffloadConfig).validate_python({field: value})
 
 
+def test_transfer_balancing_is_opt_in_for_global_shards():
+    assert not ExpertOffloadConfig().balance_transfers
+    with pytest.raises(ValueError, match="balance_transfers"):
+        ExpertOffloadConfig(enabled=True, num_device_experts=2, balance_transfers=True)
+    with pytest.raises(ValueError, match="balance_transfers"):
+        ExpertOffloadConfig(enabled=True, num_device_experts=2, host_storage={"mode": "global_sharded"},
+                            balance_transfers="invalid")
+
+
+@pytest.mark.parametrize("balance", [False, True])
+@pytest.mark.parametrize("log_wait", [False, True])
+def test_transfer_wait_is_independent_of_placement(balance, log_wait):
+    config = ExpertOffloadConfig(
+        enabled=True,
+        num_device_experts=42,
+        host_storage={"mode": "global_sharded"},
+        balance_transfers=balance,
+        log_transfer_wait=log_wait,
+    )
+    assert config.log_transfer_wait is log_wait
+    assert config.balance_transfers is balance
+
+
+def test_transfer_wait_requires_global_shards_and_valid_bool():
+    assert not ExpertOffloadConfig().log_transfer_wait
+    with pytest.raises(ValueError, match="log_transfer_wait"):
+        ExpertOffloadConfig(enabled=True, num_device_experts=2, log_transfer_wait=True)
+    with pytest.raises(ValueError, match="log_transfer_wait"):
+        ExpertOffloadConfig(
+            enabled=True, num_device_experts=2, host_storage={"mode": "global_sharded"}, log_transfer_wait="invalid"
+        )
+
+
 def make_global_config(slots=32):
     return ExpertOffloadConfig(enabled=True, num_device_experts=slots, host_storage={"mode": "global_sharded"})
 
