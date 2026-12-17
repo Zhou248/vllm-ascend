@@ -86,9 +86,12 @@ from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
     dispose_layer,
+    enable_attn_chunk,
+    enable_attn_chunk_verify,
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp_replicated_indexer,
     enable_sp,
+    get_attn_chunk_size,
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
@@ -97,6 +100,20 @@ from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
 # NoPE sparse MLA operator helpers.
 SMLA_METADATA_SIZE = 2048
+
+
+def _attn_chunk_rank0() -> bool:
+    """True only on the global rank-0 process, to keep attn-chunk diagnostic
+    logs from being printed by every rank in TP/PCP runs. Falls back to True
+    when the process group is not initialized (e.g. unit tests)."""
+    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+        return True
+    try:
+        return torch.distributed.get_rank() == 0
+    except Exception:
+        return True
+
+
 SMLA_LEGACY_METADATA_SIZE = 1024
 # GLM5Next's SFA path carries no learnable attention sink, but SparseFlashMla
 # still requires a per-head float32 sinks tensor. This is the placeholder value
@@ -957,6 +974,27 @@ class AscendSFAImpl(MLAAttentionImpl):
         self._is_mtp_layer = is_mtp_layer(hf_config, self.layer_name)
         self.skip_indexer_pre_process = self.skip_topk and not self._is_mtp_layer
         self.has_indexer = self.indexer is not None
+        # SFA query-dim chunking switches (default off; prefill-only). Each
+        # chunk runs the sparse-flash-attention kernel + v_up_proj on a
+        # chunk-sized query slice so only one chunk-sized attn output is live
+        # at a time, lowering the MTP step0 prefill peak.
+        self.enable_attn_chunk = enable_attn_chunk()
+        self.attn_chunk_size = get_attn_chunk_size()
+        self.verify_attn_chunk = enable_attn_chunk_verify()
+        # One-shot peak/tensor diagnostic: printed once on the first chunked
+        # MTP-layer prefill (step0), then suppressed.
+        self._attn_chunk_diag_logged = False
+        if self._is_mtp_layer and _attn_chunk_rank0():
+            logger.warning_once(
+                "[ATTN_CHUNK][INIT] layer=%s enable_attn_chunk=%s attn_chunk_size=%s "
+                "verify=%s is_mtp_layer=%s qk_rope_head_dim=%s",
+                self.layer_name,
+                self.enable_attn_chunk,
+                self.attn_chunk_size,
+                self.verify_attn_chunk,
+                self._is_mtp_layer,
+                self.qk_rope_head_dim,
+            )
         if not self.has_indexer and not self.skip_topk:
             raise ValueError(
                 "Indexer is required for DSA unless skip_topk is enabled. "
@@ -1969,6 +2007,294 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         return output
 
+    def _run_sfa_attention(
+        self,
+        ql_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        topk_indices: torch.Tensor,
+        attn_metadata: M,
+        actual_seq_lengths_query: torch.Tensor,
+        actual_seq_lengths_key: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run sparse-flash-attention, optionally chunked on the query dim.
+
+        Returns the **v_up_proj'd** attention output
+        ``[num_tokens, local_num_heads * v_head_dim]`` — i.e. this method owns
+        the ``_v_up_proj`` step, so the caller must NOT apply it again.
+
+        When ``enable_attn_chunk`` is on and the query token count exceeds
+        ``attn_chunk_size``, the query range is split into chunks and the SFA
+        kernel + ``v_up_proj`` run once per chunk, writing into one full-sized
+        v_up-space output buffer. Only one chunk-sized *raw* SFA output is live
+        at a time (the pre-v_up ``[chunk, H, kv_lora_rank]`` tensor), which is
+        the peak reduction: the full-N raw tensor is never materialized.
+        Otherwise the original single-call path runs (raw kernel out → v_up_proj).
+
+        Correctness with ``sparse_mode=3`` (the kernel default): the kernel's
+        per-query causal threshold is
+        ``actual_seq_kv - actual_seq_query + query_idx + 1``. For each chunk we
+        rebuild per-request ``actual_seq_lengths_query`` (query counts inside
+        the chunk) and shrink ``actual_seq_lengths_key`` to the KV length
+        causally visible at the chunk's end
+        (``seq_lens - max(0, seq_end - chunk_end)``). For a full-sequence chunk
+        this makes the threshold equal the query's true absolute KV position,
+        so chunked execution is token-for-token equivalent to the single call.
+        The ``topk_indices`` are per-query absolute KV positions and are sliced
+        ``[cs:ce]`` with no remapping; the per-request ``block_table`` is reused
+        unchanged across chunks.
+        """
+        seq_len = ql_nope.shape[0]
+        # Only chunk over the real (unpadded) query tokens; any trailing graph
+        # padding rows stay untouched in the output (uninitialized, like the
+        # single-call path) and are ignored by the downstream output[:num_tokens]
+        # slice. In eager prefill (the MTP step0 target) num_actual_tokens ==
+        # num_input_tokens, so this covers the whole tensor.
+        real_seq_len = min(seq_len, attn_metadata.num_actual_tokens)
+        # Chunk whenever the query token count exceeds chunk_size, regardless of
+        # attn_state. Rationale: vLLM tags the MTP draft step0 (a full N-token
+        # attention pass, N up to thousands) as DecodeOnly, so filtering on the
+        # state enum would wrongly skip exactly the path we want to chunk. The
+        # genuine 1-token decode is excluded naturally by
+        # `real_seq_len > chunk_size`, and chunk_size defaults to 1024 so a
+        # misconfigured tiny value chunking a real decode is not a concern in
+        # practice.
+        use_attn_chunk = (
+            self.enable_attn_chunk
+            and self.attn_chunk_size is not None
+            and self.attn_chunk_size > 0
+            and real_seq_len > self.attn_chunk_size
+            # The NoPE path (qk_rope_head_dim == 0) dispatches to `sparse_mla`,
+            # which consumes attn_metadata directly and ignores the per-chunk
+            # actual_seq_lengths we rebuild; chunking it would feed a sliced
+            # query against full metadata and is unsafe. Only the RoPE path
+            # (DeviceOperator.execute_sparse_flash_attention_process) honors the
+            # per-chunk seq lengths, so restrict chunking to it.
+            and self.qk_rope_head_dim != 0
+        )
+
+        # Per-forward dispatch log: MTP layers only, rank0 only, so the backbone
+        # layers stay quiet but the MTP attention path reports every forward's
+        # chunking decision.
+        if self._is_mtp_layer and _attn_chunk_rank0():
+            if use_attn_chunk:
+                logger.warning(
+                    "[ATTN_CHUNK][FWD] layer=%s CHUNKED seq_len=%s real=%s chunk_size=%s num_chunks=%s attn_state=%s",
+                    self.layer_name,
+                    seq_len,
+                    real_seq_len,
+                    self.attn_chunk_size,
+                    cdiv(real_seq_len, self.attn_chunk_size),
+                    attn_metadata.attn_state,
+                )
+            else:
+                logger.warning(
+                    "[ATTN_CHUNK][FWD] layer=%s SINGLE seq_len=%s real=%s "
+                    "chunk_size=%s attn_state=%s enable=%s qk_rope=%s",
+                    self.layer_name,
+                    seq_len,
+                    real_seq_len,
+                    self.attn_chunk_size,
+                    attn_metadata.attn_state,
+                    self.enable_attn_chunk,
+                    self.qk_rope_head_dim,
+                )
+
+        # Step0 one-shot diagnostic: exactly one peak/tensor-size status block
+        # on the MTP layer's first chunked forward (step0), then suppressed.
+        # rank0 only.
+        diag = self._is_mtp_layer and not self._attn_chunk_diag_logged and _attn_chunk_rank0()
+        if diag:
+            self._attn_chunk_diag_logged = True
+
+        if not use_attn_chunk:
+            raw = self._execute_sparse_flash_attention_process(
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+            )
+            return self._v_up_proj(raw)
+
+        # query_start_loc is the packed-query cumulative starts [num_reqs+1],
+        # starts[0]==0; cum_query_lens (actual_seq_lengths_query) is starts[1:].
+        # The underlying buffer is pre-allocated for max_num_seqs+1, so slice to
+        # the real request count to avoid trailing zero-length "phantom" seqs
+        # inflating batch_size and skewing per-chunk metadata.
+        starts = attn_metadata.query_start_loc
+        if starts is None:
+            # No per-request layout available; fall back to the single call.
+            return self._v_up_proj(
+                self._execute_sparse_flash_attention_process(
+                    ql_nope,
+                    q_pe,
+                    kv_cache,
+                    topk_indices,
+                    attn_metadata,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                )
+            )
+        num_reqs = starts.shape[0] - 1
+        seq_begins = starts[:-1]
+        seq_ends = starts[1:]
+        kv_lens = actual_seq_lengths_key[:num_reqs]
+        chunk_size = self.attn_chunk_size
+
+        def _mb(t: torch.Tensor | None) -> float:
+            if t is None:
+                return 0.0
+            return t.numel() * t.element_size() / (1024 * 1024)
+
+        def _mb_cat(a: torch.Tensor, b: torch.Tensor) -> float:
+            # Theoretical size of torch.cat([a, b], dim=-1) without allocating it,
+            # so logging never creates the very peak tensor we are avoiding.
+            return (a.numel() + b.numel()) * a.element_size() / (1024 * 1024)
+
+        # verify mode: run the full single call once as a reference, then
+        # compare each chunk slice. Doubles attention cost — debug only.
+        # _run_sfa_attention returns v_up_proj'd output (the caller no longer
+        # applies v_up_proj itself), so the verify path returns the v_up_proj'd
+        # reference. chunk_out and ref_full are both v_up_proj'd, so the
+        # per-chunk comparison is apples-to-apples.
+        ref_full = None
+        if self.verify_attn_chunk:
+            ref_raw = self._execute_sparse_flash_attention_process(
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+            )
+            ref_full = self._v_up_proj(ref_raw)
+
+        if diag:
+            first_chunk = min(chunk_size, real_seq_len)
+            logger.warning(
+                "[ATTN_CHUNK][STEP0] layer=%s seq_len=%s real=%s num_reqs=%s "
+                "chunk_size=%s num_chunks=%s | FULL: ql_nope=%.1fMiB q_pe=%.1fMiB "
+                "cat(ql_nope+q_pe)=%.1fMiB topk=%.1fMiB | "
+                "CHUNK(first): cat=%.1fMiB (%.1fx smaller) | chunking...",
+                self.layer_name,
+                seq_len,
+                real_seq_len,
+                num_reqs,
+                chunk_size,
+                cdiv(real_seq_len, chunk_size),
+                _mb(ql_nope),
+                _mb(q_pe),
+                _mb_cat(ql_nope, q_pe),
+                _mb(topk_indices),
+                _mb_cat(ql_nope[:first_chunk], q_pe[:first_chunk]),
+                _mb_cat(ql_nope, q_pe) / max(_mb_cat(ql_nope[:first_chunk], q_pe[:first_chunk]), 1e-9),
+            )
+
+        if self.verify_attn_chunk:
+            # Reference already holds the full output; just verify each chunk
+            # against it and return the reference. No separate output buffer.
+            for cs in range(0, real_seq_len, chunk_size):
+                ce = min(cs + chunk_size, real_seq_len)
+                overlap = (seq_ends.clamp(max=ce) - seq_begins.clamp(min=cs)).clamp_(min=0)
+                chunk_actual_seq_query = torch.cat(
+                    [
+                        overlap.new_zeros(1, device=overlap.device),
+                        torch.cumsum(overlap, dim=0),
+                    ]
+                )[1:].to(torch.int32)
+                tail_beyond = (seq_ends - ce).clamp_(min=0)
+                chunk_actual_seq_key = (kv_lens - tail_beyond).clamp_(min=0).to(torch.int32)
+                topk_chunk = topk_indices[cs:ce]
+                chunk_raw = self._execute_sparse_flash_attention_process(
+                    ql_nope[cs:ce],
+                    q_pe[cs:ce],
+                    kv_cache,
+                    topk_chunk,
+                    attn_metadata,
+                    chunk_actual_seq_query,
+                    chunk_actual_seq_key,
+                )
+                chunk_out = self._v_up_proj(chunk_raw)
+                # The chunk packs only its overlap tokens, contiguous from row 0.
+                real_count = int(chunk_actual_seq_query[-1].item())
+                if real_count > 0 and not torch.equal(chunk_out[:real_count], ref_full[cs : cs + real_count]):
+                    diff = (
+                        chunk_out[:real_count].to(torch.float32) - ref_full[cs : cs + real_count].to(torch.float32)
+                    ).abs()
+                    raise RuntimeError(
+                        f"[ATTN_CHUNK] mismatch at [{cs}:{ce}] layer={self.layer_name} "
+                        f"seq_len={seq_len} real_count={real_count} "
+                        f"max_abs_diff={float(diff.max().item())}"
+                    )
+                if diag:
+                    logger.warning(
+                        "[ATTN_CHUNK][STEP0]   chunk[%s:%s] tokens=%s "
+                        "chunk_raw=%.1fMiB chunk_out=%.1fMiB "
+                        "cat(ql_nope+q_pe)=%.1fMiB",
+                        cs,
+                        ce,
+                        ce - cs,
+                        _mb(chunk_raw),
+                        _mb(chunk_out),
+                        _mb_cat(ql_nope[cs:ce], q_pe[cs:ce]),
+                    )
+                del chunk_raw, chunk_out
+            if diag:
+                logger.warning(
+                    "[ATTN_CHUNK][STEP0] verify PASSED, chunked==single-call (layer=%s)",
+                    self.layer_name,
+                )
+            return ref_full
+
+        # Non-verify path: one full output buffer, written chunk by chunk. Only
+        # one chunk-sized raw SFA output is live at a time (freed before the
+        # next chunk allocates its own), which is the peak reduction source.
+        out_dim = self.local_num_heads * self.v_head_dim
+        attn_output = ql_nope.new_empty((seq_len, out_dim))
+        for cs in range(0, real_seq_len, chunk_size):
+            ce = min(cs + chunk_size, real_seq_len)
+            overlap = (seq_ends.clamp(max=ce) - seq_begins.clamp(min=cs)).clamp_(min=0)
+            chunk_actual_seq_query = torch.cat(
+                [
+                    overlap.new_zeros(1, device=overlap.device),
+                    torch.cumsum(overlap, dim=0),
+                ]
+            )[1:].to(torch.int32)
+            tail_beyond = (seq_ends - ce).clamp_(min=0)
+            chunk_actual_seq_key = (kv_lens - tail_beyond).clamp_(min=0).to(torch.int32)
+            topk_chunk = topk_indices[cs:ce]
+            chunk_raw = self._execute_sparse_flash_attention_process(
+                ql_nope[cs:ce],
+                q_pe[cs:ce],
+                kv_cache,
+                topk_chunk,
+                attn_metadata,
+                chunk_actual_seq_query,
+                chunk_actual_seq_key,
+            )
+            chunk_out = self._v_up_proj(chunk_raw)
+            attn_output[cs:ce] = chunk_out
+            if diag:
+                logger.warning(
+                    "[ATTN_CHUNK][STEP0]   chunk[%s:%s] tokens=%s "
+                    "chunk_raw=%.1fMiB chunk_out=%.1fMiB "
+                    "cat(ql_nope+q_pe)=%.1fMiB",
+                    cs,
+                    ce,
+                    ce - cs,
+                    _mb(chunk_raw),
+                    _mb(chunk_out),
+                    _mb_cat(ql_nope[cs:ce], q_pe[cs:ce]),
+                )
+            # Free the chunk temporaries before the next iteration allocates new
+            # ones, so two chunk-sized outputs never co-reside.
+            del chunk_raw, chunk_out
+        return attn_output
+
     def _store_packed_kv_cache(
         self,
         k_pe: torch.Tensor | None,
@@ -2071,6 +2397,15 @@ class AscendSFAImpl(MLAAttentionImpl):
         attn_output: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
+        if self._is_mtp_layer and attn_output.shape[0] != output.shape[0]:
+            logger.warning(
+                "[ATTN_CHUNK][SHAPE] layer=%s MISMATCH attn_output=%s output=%s use_attn_chunk=%s verify=%s",
+                self.layer_name,
+                tuple(attn_output.shape),
+                tuple(output.shape),
+                getattr(self, "enable_attn_chunk", False),
+                getattr(self, "verify_attn_chunk", False),
+            )
         if self._parallel_o_proj is not None:
             return self._parallel_o_proj.forward(attn_output, output)
         return self._project_o_proj_full(attn_output, output)
@@ -2253,6 +2588,13 @@ class AscendSFAImpl(MLAAttentionImpl):
         # Gather before NoPE trims live rows so idle and active ranks send the same shape.
         project_gate = begin_gate(hidden_states) if begin_gate is not None else None
         if attn_metadata is None:
+            if self._is_mtp_layer and _attn_chunk_rank0():
+                logger.warning(
+                    "[ATTN_CHUNK][FWD] layer=%s SKIP attn_metadata=None (profile/compile stub) "
+                    "hidden_tokens=%s → _forward_dummy, SFA not executed",
+                    self.layer_name,
+                    hidden_states.shape[0],
+                )
             return self._forward_dummy(hidden_states, output, project_gate, o_capacity)
 
         if self.qk_rope_head_dim == 0:
@@ -2449,7 +2791,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         # forward cannot provide the save event or fallback load gate for them.
         with attention_transfer_window():
             if has_local_query:
-                attn_output = self._execute_sparse_flash_attention_process(
+                # _run_sfa_attention owns the _v_up_proj step and returns the
+                # final v_up_proj'd attention output; do NOT apply it again here.
+                attn_output = self._run_sfa_attention(
                     ql_nope,
                     q_pe,
                     kv_cache,
@@ -2459,9 +2803,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     actual_seq_lengths_key,
                 )
 
-        if has_local_query:
-            attn_output = self._v_up_proj(attn_output)
-        else:
+        if not has_local_query:
             # The O-proj below still joins its PCP/TP collectives.
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
         if gate_hidden_states is not None:

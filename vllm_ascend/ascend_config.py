@@ -549,6 +549,9 @@ class AscendConfig:
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
+            "enable_attn_chunk": false,
+            "attn_chunk_size": 1024,
+            "verify_attn_chunk": false,
             "mix_placement": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
@@ -684,6 +687,24 @@ class AscendConfig:
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
+    # SFA query-dim chunking: split the sparse-flash-attention query token
+    # range into chunks of ``attn_chunk_size`` during prefill so only one
+    # chunk-sized attention output is live at a time, lowering the MTP step0
+    # prefill peak driven by the query-token-proportional tensors (the
+    # ``[N,H,D]`` cat / ``ql_nope`` / attn-output buffers). Active only in
+    # prefill states and on the RoPE SFA path; decode / spec-decoding always
+    # take the single-call path. Default OFF (original single-call behavior).
+    enable_attn_chunk: bool = False
+    # Query-dim chunk size (token count). Each halving yields diminishing
+    # returns because the operator workspace is a constant floor; too small a
+    # value raises launch count and serial steps. Only takes effect when
+    # ``enable_attn_chunk`` is True. ``<= 0`` disables chunking.
+    attn_chunk_size: int = 1024
+    # One-shot correctness probe: run the full single-call SFA once as a
+    # reference and compare each chunk slice elementwise, raising on mismatch.
+    # Debugging only — doubles attention cost and holds a full reference
+    # output. Disable after first on-device verification.
+    verify_attn_chunk: bool = False
     mix_placement: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the

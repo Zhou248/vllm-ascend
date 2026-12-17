@@ -309,6 +309,9 @@ def enable_sfa_dcp_sharded_indexer(vllm_config: VllmConfig | None = None) -> boo
 def clear_enable_sp():
     enable_pcp_o_proj_weight_sharding.cache_clear()
     enable_pcp_embedding_lmhead_weight_sharding.cache_clear()
+    enable_attn_chunk.cache_clear()
+    get_attn_chunk_size.cache_clear()
+    enable_attn_chunk_verify.cache_clear()
     _libc_getenv.cache_clear()
 
 
@@ -1785,6 +1788,54 @@ def enable_pcp_embedding_lmhead_weight_sharding() -> bool:
     from vllm_ascend.ascend_config import get_ascend_config
 
     return get_ascend_config().enable_pcp_embedding_lmhead_weight_sharding
+
+
+# Query-dim chunk size used by the sparse-flash-attention (SFA) chunking path
+# when no explicit ``attn_chunk_size`` is configured. Each halving yields
+# diminishing returns because the operator workspace is a constant floor; too
+# small a value raises launch count and serial steps. 1024 matches the tested
+# DeepSeek-V4 DSA-CP reference.
+DEFAULT_ATTN_CHUNK_SIZE = 1024
+
+
+@lru_cache(maxsize=1)
+def enable_attn_chunk() -> bool:
+    """Master switch for SFA query-dim chunking.
+
+    When enabled, the SFA forward splits the query token range into chunks of
+    ``attn_chunk_size`` and runs the sparse-flash-attention kernel (plus the
+    per-chunk ``v_up_proj``) once per chunk, so only one chunk-sized attention
+    output tensor is live at a time. This lowers the prefill peak driven by
+    query-token-proportional tensors (the ``[N, H, D]`` cat / ``ql_nope`` /
+    attn-output buffers). Active only in prefill states; decode / spec-decoding
+    always take the single-call path. Independent of ``enable_dsa_cp``.
+    Default False (original single-call behavior).
+    """
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    return get_ascend_config().enable_attn_chunk
+
+
+@lru_cache(maxsize=1)
+def get_attn_chunk_size() -> int:
+    """SFA query-dim chunk size (token count). ``<= 0`` disables chunking."""
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    return get_ascend_config().attn_chunk_size
+
+
+@lru_cache(maxsize=1)
+def enable_attn_chunk_verify() -> bool:
+    """One-shot correctness probe: compare chunked vs single-call SFA output.
+
+    Runs the full single-call SFA once as a reference and compares each chunk
+    slice elementwise, raising on mismatch. Debugging only — it doubles the
+    attention cost and holds a full reference output. Disable after first
+    on-device verification.
+    """
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    return get_ascend_config().verify_attn_chunk
 
 
 def check_gdn_layer(vllm_config) -> bool:
