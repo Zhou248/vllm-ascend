@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, ClassVar, TypeVar
 
 import torch
@@ -31,8 +31,8 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
-from vllm_ascend.attention.indexer import AscendSFAIndexerCache
-from vllm_ascend.attention.sfa_chunking import iter_sfa_views, supports_indexer_views
+from vllm_ascend.attention.indexer import AscendSFAIndexerCache, AscendSFAIndexerMetadata
+from vllm_ascend.attention.sfa_chunking import iter_sfa_views, map_token_chunks, supports_indexer_views, token_slices
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
@@ -816,6 +816,12 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         if self.nope:
             self._prepare_nope_metadata(metadata, draft_index)
         elif (
+            self.use_pcp
+            and metadata.uses_pcp_sharded_layout
+            and metadata.pcp_has_global_prefill
+            and common_attn_metadata.causal is True
+            and not getattr(common_attn_metadata, "mm_req_doc_ranges", None)
+        ) or (
             draft_index is None
             and not self.use_pcp
             and common_attn_metadata.causal is True
@@ -992,17 +998,19 @@ class AscendSFAImpl(MLAAttentionImpl):
         # contexts. Never replay their collectives per local query slice.
         base_path = type(self) is AscendSFAImpl and self.vllm_config.parallel_config.decode_context_parallel_size == 1
         self.enable_attn_chunk = base_path and getattr(ascend_config, "enable_attn_chunk", False) is True
-        self.stage_chunk_size = (
+        stage_size = (
             ascend_config.attention_chunk_size
             if base_path
             and getattr(ascend_config, "enable_attention_chunking", False) is True
-            and not self.pcp_enabled
             and self.vllm_config.parallel_config.tensor_parallel_size == 1
             and self.vllm_config.parallel_config.data_parallel_size == 1
             and self.vllm_config.lora_config is None
             and self.vllm_config.kv_transfer_config is None
             else 0
         )
+        # PCP must enter ParallelOProjection.batch once, never once per view.
+        self.stage_chunk_size = 0 if self.pcp_enabled else stage_size
+        self.pcp_stage_size = stage_size if self.pcp_enabled and self.qk_rope_head_dim else 0
         self.attn_chunk_size = getattr(ascend_config, "attn_chunk_size", DEFAULT_ATTN_CHUNK_SIZE)
         self.verify_attn_chunk = getattr(ascend_config, "verify_attn_chunk", False) is True
         # One-shot peak/tensor diagnostic: printed once on the first chunked
@@ -1580,6 +1588,18 @@ class AscendSFAImpl(MLAAttentionImpl):
                     f"tokens={values[0].shape[0]}, slots={slots.numel()}."
                 )
             gathered_cos, gathered_sin = values[1:] if len(values) > 1 else (cos, sin)
+            size = self._pcp_stage_limit(attn_metadata) if gather_kv and getattr(self, "pcp_stage_size", 0) else 0
+            if size and values[0].shape[0] > size:
+                # Consume the actual post-gather slots, including the single
+                # replicated decode prefix. Do not deduplicate per tile.
+                for rows in token_slices(values[0].shape[0], size):
+                    kv = self._exec_kv_local(
+                        values[0][rows], gathered_cos[rows], gathered_sin[rows], kv_cache, slots[rows], attn_metadata
+                    )
+                    if self.uses_packed_sfa_main_cache:
+                        self._store_packed_kv_cache(*kv, kv_cache, slots[rows], attn_metadata)
+                    del kv
+                return None, None
             return self._exec_kv_local(values[0], gathered_cos, gathered_sin, kv_cache, slots, attn_metadata)
 
         return finish if defer_wait else finish()
@@ -2448,6 +2468,19 @@ class AscendSFAImpl(MLAAttentionImpl):
         return self._project_o_proj_full(attn_output, output)
 
     def _project_o_proj_full(self, attn_output: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        # Called inside the weight switch. Never split an exchange or a
+        # reduce-scatter, only the full-weight rank-local projection.
+        size = getattr(self, "pcp_stage_size", 0)
+        if (
+            size
+            and attn_output.shape[0] > size
+            and self._parallel_o_proj is not None
+            and (self._parallel_o_proj.uses_full_weight or not self._parallel_o_proj.enabled)
+            and not isinstance(getattr(self.o_proj, "custom_op", None), OProjRowParallelOp)
+        ):
+            for rows in token_slices(attn_output.shape[0], size):
+                output[rows].copy_(self.o_proj(attn_output[rows])[0])
+            return output
         output[...] = self.o_proj(attn_output)[0]
         return output
 
@@ -2629,6 +2662,53 @@ class AscendSFAImpl(MLAAttentionImpl):
         with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
+    def _pcp_stage_limit(self, meta):
+        size = getattr(self, "pcp_stage_size", 0)
+        if not size or not meta.uses_pcp_sharded_layout or not meta.pcp_has_global_prefill:
+            return 0
+        n = meta.num_input_tokens
+        if (
+            meta.chunk_starts_cpu is None
+            or meta.chunk_starts_cpu.device.type != "cpu"
+            or meta.num_actual_tokens > n
+            or meta.cos is None
+            or meta.sin is None
+            or meta.cos.shape[0] != n
+            or meta.sin.shape[0] != n
+            or self.layerwise_kv_cache_hook is not None
+            or self.enable_sparse_sfa_turboquant
+        ):
+            return 0
+        return size
+
+    def _pcp_fused_projection(self, fused_type, hidden, cache, meta, slots, size):
+        # Each fused prolog writes *local* cache slots. Leave the full
+        # slot tables intact for the one subsequent PCP cache exchange.
+        def project(rows):
+            kwargs = dict(
+                hidden_states=hidden[rows],
+                kv_cache=cache,
+                cos=meta.cos[rows],
+                sin=meta.sin[rows],
+                slot_mapping=slots[rows],
+                attn_metadata=meta,
+            )
+            if fused_type == PreprocessType.PROLOG_V3:
+                _, q, pe, qc = self._sfa_preprocess_prolog_v3(**kwargs)
+            else:
+                _, q, pe, qc = self._sfa_preprocess_mlapo(**kwargs, num_input_tokens=rows.stop - rows.start)
+            return q, pe, qc if self.runtime_has_indexer else None
+
+        return map_token_chunks(hidden.shape[0], size, project)
+
+    def _pcp_native_qkv(self, hidden, size):
+        def project(rows):
+            qkv = self.fused_qkv_a_proj(hidden[rows])[0]
+            q, kv = qkv.split([self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1)
+            return self.q_a_layernorm(q), kv
+
+        return map_token_chunks(hidden.shape[0], size, project)
+
     def _forward_with_views(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         size = getattr(self, "stage_chunk_size", 0)
         if (
@@ -2729,6 +2809,17 @@ class AscendSFAImpl(MLAAttentionImpl):
         actual_seq_lengths_query = attn_metadata.cum_query_lens
         actual_seq_lengths_key = attn_metadata.seq_lens
         topk_num_tokens = num_input_tokens or hidden_states.shape[0]
+        pcp_chunk_size = self._pcp_stage_limit(attn_metadata) if getattr(self, "pcp_stage_size", 0) else 0
+        if pcp_chunk_size and indexer_attn_metadata is not None:
+            if type(indexer_attn_metadata) is AscendSFAIndexerMetadata and (
+                indexer_attn_metadata.num_actual_tokens == attn_metadata.num_actual_tokens
+                and indexer_attn_metadata.seq_lens.shape == attn_metadata.seq_lens.shape
+            ):
+                indexer_attn_metadata = replace(
+                    indexer_attn_metadata,
+                    pcp_query_starts_cpu=attn_metadata.chunk_starts_cpu,
+                    pcp_chunk_size=pcp_chunk_size,
+                )
 
         fused_type: PreprocessType = self.preprocess_type
         # PROLOG_V3 serves every attention state (decode, spec decoding and
@@ -2770,7 +2861,11 @@ class AscendSFAImpl(MLAAttentionImpl):
                 assert fused_slots is not None and attn_metadata.pcp_prolog_global_slots is not None, (
                     "PCP fused preprocessing requires slots prepared by the metadata builder."
                 )
-            if fused_type == PreprocessType.PROLOG_V3:
+            if pcp_chunk_size and gather_pcp_kv and num_input_tokens > pcp_chunk_size:
+                ql_nope, q_pe, q_c = self._pcp_fused_projection(
+                    fused_type, hidden_states, kv_cache, attn_metadata, fused_slots, pcp_chunk_size
+                )
+            elif fused_type == PreprocessType.PROLOG_V3:
                 if self.pcp_enabled and not gather_pcp_kv:
                     # Reuse the builder's local view to cache the int64 conversion across layers.
                     fused_slots = attn_metadata.slot_mapping
@@ -2802,13 +2897,16 @@ class AscendSFAImpl(MLAAttentionImpl):
         # native
         else:
             assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
-            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
-            q_c, kv_no_split = qkv_lora.split(
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                dim=-1,
-            )
-            assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
-            q_c = self.q_a_layernorm(q_c)
+            if pcp_chunk_size and num_input_tokens > pcp_chunk_size:
+                q_c, kv_no_split = self._pcp_native_qkv(hidden_states, pcp_chunk_size)
+            else:
+                qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+                q_c, kv_no_split = qkv_lora.split(
+                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                    dim=-1,
+                )
+                assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
+                q_c = self.q_a_layernorm(q_c)
 
             # The prepared hidden states feed the indexer's k path (same stage
             # as the weights path input).
@@ -2829,16 +2927,24 @@ class AscendSFAImpl(MLAAttentionImpl):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None
                 k_hidden_states = self.indexer.prepare_pcp_hidden(k_hidden_states, indexer_attn_metadata)
             self._prefetch_o_proj_in_preprocess()
-            ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
+            if pcp_chunk_size and num_input_tokens > pcp_chunk_size:
+
+                def project_query(rows):
+                    q, pe = self._q_proj_and_k_up_proj(q_c[rows])
+                    return q, self.rope_single(pe, cos[rows], sin[rows])
+
+                ql_nope, q_pe = map_token_chunks(num_input_tokens, pcp_chunk_size, project_query)
+            else:
+                ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
             if callable(kv_outputs):
                 kv_outputs = kv_outputs()
             k_pe, k_nope = kv_outputs[:2]
             knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
-            if self.qk_rope_head_dim:
+            if self.qk_rope_head_dim and not (pcp_chunk_size and num_input_tokens > pcp_chunk_size):
                 q_pe = self.rope_single(q_pe, cos, sin)
             self._on_query_ready(ql_nope, q_pe, attn_metadata)
 
-            if self.uses_packed_sfa_main_cache:
+            if self.uses_packed_sfa_main_cache and k_pe is not None:
                 self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
             self._on_kv_cache_written(kv_cache, attn_metadata)
 

@@ -47,6 +47,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.sfa_chunking import map_token_chunks, pcp_indexer_views, token_slices
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     split_decodes_and_prefills,
@@ -241,6 +242,8 @@ class AscendSFAIndexerMetadata:
     qli_inputs: QLIMetadata | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
+    pcp_query_starts_cpu: torch.Tensor | None = None
+    pcp_chunk_size: int = 0
 
 
 class AscendSFAIndexerCache(DeepseekV32IndexerCache):
@@ -1057,6 +1060,54 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         )
         return q_stream, fuse_cache, fuse_store
 
+    def _forward_pcp_chunks(self, hidden, q_c, k_hidden, meta, compute_topk):
+        size = meta.pcp_chunk_size
+        # Preserve the padded rank stride until both K and its scales have
+        # been gathered. Even an idle query owner must participate.
+        k, scale, weights = map_token_chunks(
+            k_hidden.shape[0], size, lambda r: self.forward_k(k_hidden[r], meta.cos[r], meta.sin[r])
+        )
+        k, scale, slots = self._gather_cache_inputs(k, scale, meta)
+        indices = meta.cache_scatter_indices
+        for r in token_slices(slots.numel(), size):
+            self.write_cache(
+                k[r], None if scale is None else scale[r], slots[r], None if indices is None else indices[r]
+            )
+        del k, scale
+        n = meta.num_actual_tokens
+        if not compute_topk or not n:
+            return None
+
+        # The caller owns shared TopK across layers. Keep padded rows so its
+        # full-step buffer can be updated once, after all live rows are ready.
+        for rows, view in pcp_indexer_views(meta, size):
+            query = tuple(t[rows] for t in q_c) if isinstance(q_c, tuple) else q_c[rows]
+            q, q_scale, shape = self._forward_q(hidden[rows], query, view.cos, view.sin)
+            w = weights[rows] if hidden is k_hidden else self.wk_weights_proj(hidden[rows])[0][:, self.head_dim :]
+            part = DeviceOperator.indexer_select_post_process(
+                q,
+                q_scale,
+                shape,
+                w,
+                self.k_cache.kv_cache,
+                INDEXER_K_CACHE_SLOT,
+                INDEXER_SCALE_CACHE_SLOT,
+                view,
+                view.actual_seq_lengths_query,
+                view.actual_seq_lengths_key,
+                self.enable_sparse_li_c8,
+                self.enable_sparse_li_c4,
+                self.use_torch_npu_lightning_indexer,
+                topk=self.topk_tokens,
+            )
+            if rows.start == 0:
+                out = part.new_empty((hidden.shape[0], *part.shape[1:]))
+                if n < hidden.shape[0]:
+                    out[n:].fill_(-1)
+            out[rows].copy_(part)
+            del q, q_scale, part, w
+        return out
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1077,6 +1128,27 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         inputs."""
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
+        size = getattr(indexer_metadata, "pcp_chunk_size", 0)
+        if (
+            size
+            and self.use_pcp
+            and not self._sharded_dcp
+            and not self.enable_sparse_li_c4
+            and indexer_metadata.uses_pcp_sharded_layout
+            and indexer_metadata.pcp_query_starts_cpu is not None
+            and indexer_metadata.topk_selector is None
+            and indexer_metadata.kv_gather_block_ids is None
+            and indexer_metadata.qli_metadata_group_id is None
+            and indexer_metadata.qli_dcp_args is None
+            and indexer_metadata.local_visible_lengths is None
+            and isinstance(k_hidden_states, torch.Tensor)
+            and cos is not None
+            and sin is not None
+            and indexer_metadata.pcp_query_starts_cpu.numel() == indexer_metadata.seq_lens.numel() + 1
+            and k_hidden_states.shape[0] == hidden_states.shape[0] == cos.shape[0] == sin.shape[0]
+            and indexer_metadata.num_actual_tokens <= hidden_states.shape[0]
+        ):
+            return self._forward_pcp_chunks(hidden_states, q_c, k_hidden_states, indexer_metadata, compute_topk)
         q_stream, fuse_cache, fuse_store = self._select_execution_paths(k_hidden_states, indexer_metadata, compute_topk)
         q_result = None
         if q_stream is not None:
