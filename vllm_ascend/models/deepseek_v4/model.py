@@ -99,6 +99,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_shard,
 )
 from vllm_ascend.models.deepseek_v4.compressor import Compressor
+from vllm_ascend.models.deepseek_v4.hc_chunk import hc_head
 from vllm_ascend.models.deepseek_v4.indexer import DeepseekV4Indexer
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
@@ -894,6 +895,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.hc_head_fn = nn.Parameter(torch.empty(hc_mult, hc_dim, dtype=torch.float32))
         self.hc_head_base = nn.Parameter(torch.empty(hc_mult, dtype=torch.float32))
         self.hc_head_scale = nn.Parameter(torch.empty(1, dtype=torch.float32))
+        cfg = get_ascend_config()
+        self.hc_chunk_size = cfg.ffn_chunk_size if cfg.enable_ffn_chunking else 0
         self.hc_norm = RMSNorm(hc_dim, eps=config.rms_norm_eps, has_weight=False, dtype=torch.float32)
 
         # Pre-hc_head residual stream buffer for the speculative draft
@@ -921,13 +924,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         return self.embed_tokens(input_ids)
 
     def hc_head(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
-        shape, dtype = x.size(), x.dtype
-        x = x.flatten(1).float()
-        x_norm = self.hc_norm(x)
-        mixes = torch.nn.functional.linear(x_norm, hc_fn)
-        pre = torch.sigmoid(mixes * hc_scale + hc_base) + self.hc_eps
-        y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=1)
-        return y.to(dtype)
+        return hc_head(x, hc_fn, hc_scale, hc_base, self.hc_norm, self.hc_eps, self.hc_chunk_size)
 
     def forward(
         self,

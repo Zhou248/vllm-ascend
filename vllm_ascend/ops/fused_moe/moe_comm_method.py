@@ -35,6 +35,13 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInp
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
+from vllm_ascend.ops.fused_moe.moe_ffn_chunking import (
+    aligned_chunk_count,
+    can_slice_routing,
+    run_moe_ffn_in_token_chunks,
+    run_routed_chunks,
+    supports_moe_ffn_chunking,
+)
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalize,
@@ -98,6 +105,8 @@ class MoECommMethod(ABC):
 
     def __init__(self, moe_config: FusedMoEConfig):
         self.moe_config = moe_config
+        cfg = get_ascend_config()
+        self._ffn_chunk_size = cfg.ffn_chunk_size if getattr(cfg, "enable_ffn_chunking", False) is True else 0
 
         self.token_dispatcher = self._get_token_dispatcher()
         self.prepare_finalize = self._get_prepare_finalize()
@@ -131,10 +140,26 @@ class MoECommMethod(ABC):
         hidden_states = self.prepare_finalize.finalize(hidden_states, reduce_results, padded_hidden_states_shape)
         return hidden_states
 
-    def fused_experts(
+    def fused_experts(self, fused_experts_input: MoEFusedExpertsInput, quant_method=None):
+        size = getattr(self, "_ffn_chunk_size", 0)
+        if size and isinstance(self, (AlltoAllCommImpl, FusedMC2CommImpl)):
+            data = fused_experts_input
+            group = get_ep_group() if self.moe_config.ep_size > 1 else None
+            count = aligned_chunk_count(
+                data.hidden_states.shape[0], size, self.lora_context is None and can_slice_routing(data), group
+            )
+            if count > 1:
+                return run_routed_chunks(
+                    data, count, lambda chunk: self._fused_experts_once(chunk, quant_method, chunked=True)
+                )
+        return self._fused_experts_once(fused_experts_input, quant_method)
+
+    def _fused_experts_once(
         self,
         fused_experts_input: MoEFusedExpertsInput,
         quant_method=None,
+        *,
+        chunked: bool = False,
     ):
         # Check constraints
         assert fused_experts_input.hidden_states.dtype in [
@@ -166,13 +191,44 @@ class MoECommMethod(ABC):
             # its own MLP implementation.
             mlp_output, before_gmm2_evt = self._apply_mlp(mlp_compute_input)
         else:
-            mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
+            size = getattr(self, "_ffn_chunk_size", 0)
+            if (
+                size
+                and isinstance(self, (AllGatherCommImpl, MC2CommImpl))
+                and mlp_compute_input.hidden_states.shape[0] > size
+                and supports_moe_ffn_chunking(mlp_compute_input)
+                # Sharded W4A8 exchanges maxima in the original routing
+                # order. Its permutation and collective span the full batch.
+                and not (
+                    hasattr(type(quant_method), "_uses_shared_activation_scale")
+                    and quant_method._uses_shared_activation_scale(mlp_compute_input.activation)
+                )
+            ):
+                mlp_output, before_gmm2_evt = run_moe_ffn_in_token_chunks(
+                    mlp_compute_input, chunk_size=size, apply_mlp=lambda part: apply_moe_mlp(part, quant_method)
+                )
+            else:
+                mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
 
         before_combine_evt = maybe_record_event()
-        routed_out = self.token_dispatcher.token_combine(
-            hidden_states=mlp_output,
-            combine_metadata=token_dispatch_output.combine_metadata,
-        )
+        combine_metadata = token_dispatch_output.combine_metadata
+        # The column count depends only on the model layout. Even ranks with
+        # no received experts must launch all four exchanges in the same order.
+        if (
+            chunked
+            and isinstance(self.token_dispatcher, TokenDispatcherWithAll2AllV)
+            and mlp_output.ndim == 2
+            and mlp_output.shape[1] == 4096
+            and mlp_output.dtype == torch.bfloat16
+        ):
+            received = self.token_dispatcher.exchange_combine_columns(mlp_output, combine_metadata)
+            del mlp_output
+            routed_out = self.token_dispatcher._combine_postprocess(received, combine_metadata)
+        else:
+            routed_out = self.token_dispatcher.token_combine(
+                hidden_states=mlp_output,
+                combine_metadata=combine_metadata,
+            )
 
         return FusedExpertsResult(
             routed_out=routed_out,
@@ -676,10 +732,12 @@ class FusedMC2CommImpl(MoECommMethod):
         # return value, so there is nothing to keep on the instance.
         return out, expert_tokens
 
-    def fused_experts(
+    def _fused_experts_once(
         self,
         fused_experts_input: MoEFusedExpertsInput,
         quant_method=None,
+        *,
+        chunked: bool = False,
     ):
         if quant_method is not None:
             weights = quant_method.get_fused_mc2_weights(fused_experts_input.layer)

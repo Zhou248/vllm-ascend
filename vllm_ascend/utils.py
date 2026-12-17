@@ -1851,9 +1851,9 @@ def enable_attn_chunk() -> bool:
     ``attn_chunk_size`` and runs the sparse-flash-attention kernel (plus the
     per-chunk ``v_up_proj``) once per chunk, so only one chunk-sized attention
     output tensor is live at a time. This lowers the prefill peak driven by
-    query-token-proportional tensors (the ``[N, H, D]`` cat / ``ql_nope`` /
-    attn-output buffers). Active only in prefill states; decode / spec-decoding
-    always take the single-call path. Independent of ``enable_dsa_cp``.
+    the raw attention output. Eligibility depends on the real query count,
+    including long MTP draft steps tagged DecodeOnly. Only the supported
+    RoPE SFA layout honors per-chunk sequence lengths.
     Default False (original single-call behavior).
     """
     from vllm_ascend.ascend_config import get_ascend_config

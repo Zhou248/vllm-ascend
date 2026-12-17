@@ -258,3 +258,27 @@ def test_cache_query_preparation_delegates_ordinary_metadata(cache_query_case):
     args = (*case.args[:3], {"layer": object()}, case.args[4])
     assert case.impl._prepare_caches_and_query(*args) == (False, None)
     assert not case.operations.mock_calls
+
+
+@pytest.mark.parametrize("actual", [0, 2])
+def test_pcp_chunk_cache_collectives_and_empty_rank(cache_query_case, actual):
+    case = cache_query_case
+    case.common.num_actual_tokens = actual
+    case.metadata.query_chunks = (object(),) if actual else ()
+    case.metadata.pcp_global_chunks = (
+        SimpleNamespace(start=0, end=3, metadata=object()),
+        SimpleNamespace(start=3, end=4, metadata=object()),
+    )
+    case.operations.gather.return_value = torch.arange(4).reshape(4, 1)
+    assert case.impl._prepare_caches_and_query(*case.args) == (True, None)
+    assert [op[0] for op in case.operations.mock_calls] == [
+        "gather",
+        "swa",
+        "compressor",
+        "indexer",
+        "swa",
+        "compressor",
+        "indexer",
+        "weights",
+    ]
+    assert [call.args[1].shape[0] for call in case.operations.swa.call_args_list] == [3, 1]

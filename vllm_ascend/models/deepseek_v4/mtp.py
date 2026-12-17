@@ -30,6 +30,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
+from vllm_ascend.models.deepseek_v4.hc_chunk import hc_head
 from vllm_ascend.models.deepseek_v4.model import (
     AscendDeepseekV4ForCausalLM,
     DeepseekV2MixtureOfExperts,
@@ -108,6 +109,8 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
         self.hc_head_scale = nn.Parameter(torch.empty(1, dtype=torch.float32))
 
         self.norm_eps = config.rms_norm_eps
+        cfg = get_ascend_config()
+        self.hc_chunk_size = cfg.ffn_chunk_size if cfg.enable_ffn_chunking else 0
         self.hc_norm = RMSNorm(hc_dim, eps=config.rms_norm_eps, has_weight=False, dtype=torch.float32)
 
     def forward(
@@ -165,13 +168,7 @@ class DeepSeekMultiTokenPredictorLayer(nn.Module):
         return hidden_states.flatten(1)
 
     def hc_head(self, x: torch.Tensor, hc_fn: torch.Tensor, hc_scale: torch.Tensor, hc_base: torch.Tensor):
-        shape, dtype = x.size(), x.dtype
-        x = x.flatten(1).float()
-        x_norm = self.hc_norm(x)
-        mixes = torch.nn.functional.linear(x_norm, hc_fn)
-        pre = torch.sigmoid(mixes * hc_scale + hc_base) + self.hc_eps
-        y = torch.sum(pre.unsqueeze(-1) * x.view(shape), dim=1)
-        return y.to(dtype)
+        return hc_head(x, hc_fn, hc_scale, hc_base, self.hc_norm, self.hc_eps, self.hc_chunk_size)
 
 
 class DeepSeekMultiTokenPredictor(nn.Module):

@@ -32,6 +32,11 @@ from vllm_ascend.attention.dsa_attn_kv_plan import (
     is_a5_bf16_kv_enabled,
     write_dsa_cache,
 )
+from vllm_ascend.attention.dsa_pcp_chunking import (
+    DSAPCPChunk,
+    compute_pcp_chunk_geometries,
+    slice_pcp_chunk_common_metadata,
+)
 from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
     mixed_quant_sparse_flash_mla_metadata_fp8,
     mixed_quant_sparse_flash_mla_metadata_turboquant,
@@ -493,6 +498,7 @@ class AscendDSAReqMetadata:
     # Every layer of a cache group receives the same builder output, so this
     # key lets the compressor metadata be computed once per group per substep.
     cache_group_key: str = ""
+    chunk_offset: int = 0
     sas_metadata: torch.Tensor = None
     qli_metadata: torch.Tensor = None
     qli_cu_seqlens_q: torch.Tensor = None
@@ -531,6 +537,7 @@ class AscendDSAMetadata:
     # metadata for dsv4 indexer
 
     hadamard: torch.Tensor | None = None
+    query_chunks: tuple[DSAPCPChunk, ...] = ()
 
 
 DSAMetadataDict: TypeAlias = dict[str, AscendDSAMetadata]
@@ -896,6 +903,14 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.layer_names = list(layer_names)
         # vLLM assigns the builder result to every layer in an attention group.
         self.cache_group_key = layer_names[0]
+        # Builders may be constructed by cache planners before plugin initialization.
+        config = getattr(vllm_config, "additional_config", None)
+        self._attention_chunk_size = (
+            get_ascend_config().attention_chunk_size
+            if isinstance(config, dict) and config.get("enable_attention_chunking") is True
+            else 0
+        )
+        self._local_chunk_builders: list[_DSAChunkMetadataBuilder] = []
         self.hadamard = None
         self._init_hadamard(layer_names)
         max_num_reqs = scheduler_config.max_num_seqs * self._request_capacity_factor
@@ -1058,7 +1073,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             formatted_slot_mapping=kwargs.get("formatted_slot_mapping"),
         )
 
-        return self.metadata_cls(  # type: ignore
+        result = self.metadata_cls(  # type: ignore
             num_actual_tokens=self.num_actual_tokens,
             head_dim=self.model_config.get_head_size(),
             num_decodes=self.num_decodes,
@@ -1068,6 +1083,68 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             req_metadata=req_metadata,
             hadamard=self.hadamard,
         )
+
+        # The ordinary path writes its own cache as each causal prefix
+        # becomes visible. Never recurse from a chunk builder or a PCP view.
+        if (
+            getattr(self, "_attention_chunk_size", 0) > 0
+            and not isinstance(self, _DSAChunkMetadataBuilder)
+            and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            and self.model_config.hf_config.model_type == "deepseek_v4"
+            and self.num_prefills > 0
+            and self.num_decodes == 0
+            and not full_graph_mode
+            and common_attn_metadata.causal is True
+            and not getattr(common_attn_metadata, "mm_req_doc_ranges", None)
+            and not getattr(self.model_config.hf_config, "vision_n_layers", 0)
+            and getattr(self.speculative_config, "method", None) != "dspark"
+            and self.vllm_config.kv_transfer_config is None
+            and (common_attn_metadata._seq_lens_cpu is not None or common_attn_metadata.seq_lens_cpu is not None)
+        ):
+            result.query_chunks = self._build_token_chunks(
+                common_attn_metadata, self._local_chunk_builders, cache_scope="unsharded"
+            )
+        return result
+
+    def _build_token_chunks(
+        self,
+        common: AscendCommonAttentionMetadata,
+        builders: list["_DSAChunkMetadataBuilder"],
+        *,
+        cache_scope: str = "global",
+    ) -> tuple[DSAPCPChunk, ...]:
+        if common.num_actual_tokens <= self._attention_chunk_size:
+            return ()
+        geometries = compute_pcp_chunk_geometries(
+            common.query_start_loc_cpu[: common.num_reqs + 1],
+            common.num_actual_tokens,
+            self._attention_chunk_size,
+        )
+        chunks = []
+        for index, geometry in enumerate(geometries):
+            if index == len(builders):
+                builder = _DSAChunkMetadataBuilder(self.kv_cache_spec, self.layer_names, self.vllm_config, self.device)
+                # A one-token tail of a prefill chunk still uses the prefill
+                # SAS/QLI layout. Each builder owns distinct metadata buffers;
+                # later chunks must not overwrite earlier chunks' views.
+                builder.decode_threshold = 0
+                # Compressor metadata is memoized on the forward context by
+                # cache group. A chunk has different positions and output rows
+                # from both the full batch and its siblings.
+                builder.cache_group_key = f"{builder.cache_group_key}:pcp:{cache_scope}:{index}"
+                builders.append(builder)
+            chunk_common = slice_pcp_chunk_common_metadata(common, geometry)
+            metadata = builders[index].build(
+                0,
+                chunk_common,
+                False,
+                num_actual_reqs=chunk_common.num_reqs,
+                common_ratio_to_sas_metadata={},
+                can_use_rope_cache=False,
+                full_graph_mode=False,
+            )
+            chunks.append(DSAPCPChunk(geometry.start, geometry.end, metadata))
+        return tuple(chunks)
 
     def _build_sas_metadata(
         self,
@@ -1675,6 +1752,11 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         return attn_metadata
 
 
+class _DSAChunkMetadataBuilder(AscendDSAMetadataBuilder):
+    # DualChunkSwap may generate two disjoint local rows from one request.
+    _request_capacity_factor: ClassVar[int] = 2
+
+
 class AscendDSAStateMetadataBuilder(AscendDSAMetadataBuilder):
     """State cache: only the block table and request layout are consumed."""
 
@@ -2215,6 +2297,16 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             return
         get_dsa_attn_kv_plan(self.vllm_config).dsa_kv_compress_scatter(cache, kv, slot_mapping)
 
+    @staticmethod
+    def _chunk_metadata(attn_metadata, index, chunk, field):
+        group = {}
+        for name, md in attn_metadata.items():
+            plan = getattr(md, field)
+            if index >= len(plan) or (plan[index].start, plan[index].end) != (chunk.start, chunk.end):
+                raise ValueError(f"Inconsistent PCP chunk for {name} at index {index}")
+            group[name] = plan[index].metadata
+        return group
+
     def _get_layer_metadata(
         self,
         attn_layer_name: str,
@@ -2494,14 +2586,29 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             return output
 
         req_metadata = _require_req_metadata(common_attn_metadata)
-        o_proj_input[:actual_tokens] = self._forward_attention(
-            layer_name,
-            hidden_states[:actual_tokens],
-            kv_cache,
-            layer_metadata,
-            cache_is_prepared,
-            prepared_query=prepared_query,
-        )
+        chunks = getattr(common_attn_metadata, "query_chunks", ())
+        if len(chunks) > 0:
+            if (
+                hasattr(common_attn_metadata, "pcp_global_chunks") and not cache_is_prepared
+            ) or prepared_query is not None:
+                raise RuntimeError("PCP chunks require global caches and chunk-local query projection")
+            for index, chunk in enumerate(chunks):
+                group = self._chunk_metadata(attn_metadata, index, chunk, "query_chunks")
+                local = self._get_layer_metadata(layer_name, group)
+                if local.indexer is not None:
+                    local.indexer.compressor.cache.req_metadata.chunk_offset = chunk.start
+                o_proj_input[chunk.start : chunk.end] = self._forward_attention(
+                    layer_name, hidden_states[chunk.start : chunk.end], kv_cache, local, cache_is_prepared
+                )
+        else:
+            o_proj_input[:actual_tokens] = self._forward_attention(
+                layer_name,
+                hidden_states[:actual_tokens],
+                kv_cache,
+                layer_metadata,
+                cache_is_prepared,
+                prepared_query=prepared_query,
+            )
         cos = req_metadata.cos[layer_name]
         sin = req_metadata.sin[layer_name]
 

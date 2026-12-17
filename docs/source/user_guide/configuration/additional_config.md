@@ -36,6 +36,13 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
+| `enable_attn_chunk` | bool | `false` | Split RoPE sparse flash attention and V up-projection by actual query rows. Includes long MTP draft steps. Offload, HiSparse and DCP implementations keep the original path. |
+| `attn_chunk_size` | int | `1024` | Query rows per inner SFA call. Non-positive values disable this loop. |
+| `verify_attn_chunk` | bool | `false` | Compare each layer's first chunked SFA result against a full reference. Requires memory for both paths. |
+| `enable_attention_chunking` | bool | `false` | Eager causal text prefill with DCP size 1. Chunk DeepSeek V4 DSA cache writes and queries, including PCP. Also covers single-rank RoPE SFA preprocessing and indexing with independent cache views. Unsupported layouts retain the default path. |
+| `attention_chunk_size` | int | `8192` | Positive token limit per prefill stage. Applied independently to restored global rows and local PCP queries. Does not change scheduler limits. |
+| `enable_ffn_chunking` | bool | `false` | Eager routed expert chunking and DeepSeek V4 HC head chunking. AllToAll and fused MC2 (including MegaMoE) align dispatch counts across EP ranks. Chunked AllToAll exchanges 4096-wide BF16 outputs in four column tiles. AllGather and staged MC2 split eligible expert-sorted MLP rows. |
+| `ffn_chunk_size` | int | `4096` | Positive target rows per FFN or HC chunk. Uneven ranks may require larger chunks. An idle rank disables collective splitting for the group. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `kv_trace`                  | dict | `{}`    | Per-engine KV cache address diagnostics for Model Runner V2. `enabled` defaults to `false`; `action` accepts `"log"` (default) or `"raise"`. See [KV Trace](../feature_guide/kv_trace.md). |

@@ -32,6 +32,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
+from vllm_ascend.attention.sfa_chunking import iter_sfa_views, supports_indexer_views
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
@@ -85,14 +86,12 @@ from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQua
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
+    DEFAULT_ATTN_CHUNK_SIZE,
     dispose_layer,
-    enable_attn_chunk,
-    enable_attn_chunk_verify,
     enable_custom_op,
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp_replicated_indexer,
     enable_sp,
-    get_attn_chunk_size,
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
@@ -572,6 +571,7 @@ class AscendSFAMetadata:
     smla_topk_length: torch.Tensor | None = None
     smla_valid_mask: torch.Tensor | None = None
     smla_sinks: torch.Tensor | None = None
+    chunk_starts_cpu: torch.Tensor | None = None
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -815,6 +815,15 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         )
         if self.nope:
             self._prepare_nope_metadata(metadata, draft_index)
+        elif (
+            draft_index is None
+            and not self.use_pcp
+            and common_attn_metadata.causal is True
+            and metadata.num_prefills > 0
+            and metadata.num_decodes == 0
+            and num_input_tokens == num_actual_tokens
+        ):
+            metadata.chunk_starts_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
         return metadata
 
     def _prepare_nope_metadata(self, metadata: AscendSFAMetadata, draft_index: int | None) -> None:
@@ -979,13 +988,27 @@ class AscendSFAImpl(MLAAttentionImpl):
         # chunk runs the sparse-flash-attention kernel + v_up_proj on a
         # chunk-sized query slice so only one chunk-sized attn output is live
         # at a time, lowering the MTP step0 prefill peak.
-        self.enable_attn_chunk = enable_attn_chunk()
-        self.attn_chunk_size = get_attn_chunk_size()
-        self.verify_attn_chunk = enable_attn_chunk_verify()
+        # CP, offload and HiSparse subclasses may consume whole-step gather
+        # contexts. Never replay their collectives per local query slice.
+        base_path = type(self) is AscendSFAImpl and self.vllm_config.parallel_config.decode_context_parallel_size == 1
+        self.enable_attn_chunk = base_path and getattr(ascend_config, "enable_attn_chunk", False) is True
+        self.stage_chunk_size = (
+            ascend_config.attention_chunk_size
+            if base_path
+            and getattr(ascend_config, "enable_attention_chunking", False) is True
+            and not self.pcp_enabled
+            and self.vllm_config.parallel_config.tensor_parallel_size == 1
+            and self.vllm_config.parallel_config.data_parallel_size == 1
+            and self.vllm_config.lora_config is None
+            and self.vllm_config.kv_transfer_config is None
+            else 0
+        )
+        self.attn_chunk_size = getattr(ascend_config, "attn_chunk_size", DEFAULT_ATTN_CHUNK_SIZE)
+        self.verify_attn_chunk = getattr(ascend_config, "verify_attn_chunk", False) is True
         # One-shot peak/tensor diagnostic: printed once on the first chunked
         # MTP-layer prefill (step0), then suppressed.
         self._attn_chunk_diag_logged = False
-        if self._is_mtp_layer and _attn_chunk_rank0():
+        if getattr(self, "_is_mtp_layer", False) and self.enable_attn_chunk and _attn_chunk_rank0():
             logger.warning_once(
                 "[ATTN_CHUNK][INIT] layer=%s enable_attn_chunk=%s attn_chunk_size=%s "
                 "verify=%s is_mtp_layer=%s qk_rope_head_dim=%s",
@@ -2052,7 +2075,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         """
         seq_len = ql_nope.shape[0]
         # Only chunk over the real (unpadded) query tokens; any trailing graph
-        # padding rows stay untouched in the output (uninitialized, like the
+        # padding rows are zeroed before projection (unlike the
         # single-call path) and are ignored by the downstream output[:num_tokens]
         # slice. In eager prefill (the MTP step0 target) num_actual_tokens ==
         # num_input_tokens, so this covers the whole tensor.
@@ -2070,6 +2093,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             and self.attn_chunk_size is not None
             and self.attn_chunk_size > 0
             and real_seq_len > self.attn_chunk_size
+            and attn_metadata.query_start_loc is not None
+            and attn_metadata.query_start_loc.shape[0] == actual_seq_lengths_key.shape[0] + 1
             # The NoPE path (qk_rope_head_dim == 0) dispatches to `sparse_mla`,
             # which consumes attn_metadata directly and ignores the per-chunk
             # actual_seq_lengths we rebuild; chunking it would feed a sliced
@@ -2082,7 +2107,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # Per-forward dispatch log: MTP layers only, rank0 only, so the backbone
         # layers stay quiet but the MTP attention path reports every forward's
         # chunking decision.
-        if self._is_mtp_layer and _attn_chunk_rank0():
+        if getattr(self, "_is_mtp_layer", False) and self.enable_attn_chunk and _attn_chunk_rank0():
             if use_attn_chunk:
                 logger.warning(
                     "[ATTN_CHUNK][FWD] layer=%s CHUNKED seq_len=%s real=%s chunk_size=%s num_chunks=%s attn_state=%s",
@@ -2110,7 +2135,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # on the MTP layer's first chunked forward (step0), then suppressed.
         # rank0 only.
         diag = self._is_mtp_layer and not self._attn_chunk_diag_logged and _attn_chunk_rank0()
-        if diag:
+        if diag and use_attn_chunk:
             self._attn_chunk_diag_logged = True
 
         if not use_attn_chunk:
@@ -2254,6 +2279,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     "[ATTN_CHUNK][STEP0] verify PASSED, chunked==single-call (layer=%s)",
                     self.layer_name,
                 )
+            self.verify_attn_chunk = False
             return ref_full
 
         # Non-verify path: one full output buffer, written chunk by chunk. Only
@@ -2261,6 +2287,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         # next chunk allocates its own), which is the peak reduction source.
         out_dim = self.local_num_heads * self.v_head_dim
         attn_output = ql_nope.new_empty((seq_len, out_dim))
+        if real_seq_len < seq_len:
+            attn_output[real_seq_len:].zero_()
         for cs in range(0, real_seq_len, chunk_size):
             ce = min(cs + chunk_size, real_seq_len)
             overlap = (seq_ends.clamp(max=ce) - seq_begins.clamp(min=cs)).clamp_(min=0)
@@ -2406,7 +2434,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         attn_output: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        if self._is_mtp_layer and attn_output.shape[0] != output.shape[0]:
+        if getattr(self, "enable_attn_chunk", False) and self._is_mtp_layer and attn_output.shape[0] != output.shape[0]:
             logger.warning(
                 "[ATTN_CHUNK][SHAPE] layer=%s MISMATCH attn_output=%s output=%s use_attn_chunk=%s verify=%s",
                 self.layer_name,
@@ -2592,12 +2620,49 @@ class AscendSFAImpl(MLAAttentionImpl):
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
+        if getattr(self, "stage_chunk_size", 0):
+            return self._forward_with_views(layer_name, hidden_states, kv_cache, attn_metadata, output)
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
         has_prefill = attn_metadata is not None and self._has_pcp_prefill_for_o_proj(attn_metadata)
         needs_global_metadata = attn_metadata is not None and (has_prefill or self.is_pcp_decode_sharded)
         with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
+
+    def _forward_with_views(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
+        size = getattr(self, "stage_chunk_size", 0)
+        if (
+            size
+            and attn_metadata is not None
+            and attn_metadata.chunk_starts_cpu is not None
+            and self.qk_rope_head_dim
+            and self.runtime_has_indexer
+            and not self.use_index_cache
+            and self.layerwise_kv_cache_hook is None
+            and self._parallel_o_proj is None
+            and not isinstance(getattr(self.o_proj, "custom_op", None), OProjRowParallelOp)
+            and not getattr(self, "begin_gate", None)
+            and hidden_states.shape[0] == attn_metadata.num_actual_tokens > size
+            and output is not None
+            and output.shape[0] >= hidden_states.shape[0]
+            and attn_metadata.cos is not None
+            and attn_metadata.sin is not None
+            and attn_metadata.positions is not None
+            and attn_metadata.positions.shape[0] >= hidden_states.shape[0]
+            and attn_metadata.slot_mapping is not None
+            and attn_metadata.slot_mapping.shape[0] >= hidden_states.shape[0]
+            and attn_metadata.seq_lens_cpu is not None
+            and attn_metadata.cos.shape[0] == attn_metadata.sin.shape[0] == hidden_states.shape[0]
+            and (self.preprocess_type != PreprocessType.MLAPO or size <= MLAPO_MAX_SUPPORTED_TOKENS)
+        ):
+            idx = self._get_indexer_attn_metadata()
+            if supports_indexer_views(idx, hidden_states.shape[0]):
+                for rows, view, idx_view in iter_sfa_views(attn_metadata, idx, size):
+                    self._forward_impl(
+                        layer_name, hidden_states[rows], kv_cache, view, output[rows], indexer_view=idx_view
+                    )
+                return output
+        return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def _forward_impl(
         self,
@@ -2606,6 +2671,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         kv_cache: tuple[torch.Tensor, ...],
         attn_metadata: M,
         output: torch.Tensor | None = None,
+        *,
+        indexer_view=None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
         if self.enable_sparse_sfa_turboquant:
@@ -2622,7 +2689,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # Gather before NoPE trims live rows so idle and active ranks send the same shape.
         project_gate = begin_gate(hidden_states) if begin_gate is not None else None
         if attn_metadata is None:
-            if self._is_mtp_layer and _attn_chunk_rank0():
+            if getattr(self, "enable_attn_chunk", False) and self._is_mtp_layer and _attn_chunk_rank0():
                 logger.warning(
                     "[ATTN_CHUNK][FWD] layer=%s SKIP attn_metadata=None (profile/compile stub) "
                     "hidden_tokens=%s → _forward_dummy, SFA not executed",
@@ -2655,7 +2722,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         cos = attn_metadata.cos
         sin = attn_metadata.sin
         slot_mapping_sfa = self._get_sfa_kv_slot_mapping(attn_metadata)
-        indexer_attn_metadata = self._get_indexer_attn_metadata()
+        indexer_attn_metadata = indexer_view if indexer_view is not None else self._get_indexer_attn_metadata()
 
         # Inputs and outputs may be padded for CUDA graphs
         num_input_tokens = hidden_states.shape[0] if self.qk_rope_head_dim == 0 else attn_metadata.num_input_tokens
@@ -2826,9 +2893,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         with attention_transfer_window():
             self._prefetch_o_proj_before_attention(attn_metadata)
             if has_local_query:
-                # _run_sfa_attention owns the _v_up_proj step and returns the
-                # final v_up_proj'd attention output; do NOT apply it again here.
-                attn_output = self._run_sfa_attention(
+                chunked = getattr(self, "enable_attn_chunk", False) is True and self.qk_rope_head_dim != 0
+                run = self._run_sfa_attention if chunked else self._execute_sparse_flash_attention_process
+                attn_output = run(
                     ql_nope,
                     q_pe,
                     kv_cache,
@@ -2838,7 +2905,10 @@ class AscendSFAImpl(MLAAttentionImpl):
                     actual_seq_lengths_key,
                 )
 
-        if not has_local_query:
+        if has_local_query:
+            if not chunked:
+                attn_output = self._v_up_proj(attn_output)
+        else:
             # The O-proj below still joins its PCP/TP collectives.
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
         dst = output[:num_input_tokens]

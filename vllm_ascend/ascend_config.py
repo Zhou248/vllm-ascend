@@ -549,6 +549,10 @@ class AscendConfig:
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
+            "enable_ffn_chunking": false,
+            "ffn_chunk_size": 4096,
+            "enable_attention_chunking": false,
+            "attention_chunk_size": 8192,
             "enable_attn_chunk": false,
             "attn_chunk_size": 1024,
             "verify_attn_chunk": false,
@@ -684,16 +688,19 @@ class AscendConfig:
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
+    # Chunk sizes are local token counts. All extensions default to off.
+    enable_ffn_chunking: bool = False
+    ffn_chunk_size: int = 4096
+    enable_attention_chunking: bool = False
+    attention_chunk_size: int = 8192
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     # SFA query-dim chunking: split the sparse-flash-attention query token
     # range into chunks of ``attn_chunk_size`` during prefill so only one
     # chunk-sized attention output is live at a time, lowering the MTP step0
-    # prefill peak driven by the query-token-proportional tensors (the
-    # ``[N,H,D]`` cat / ``ql_nope`` / attn-output buffers). Active only in
-    # prefill states and on the RoPE SFA path; decode / spec-decoding always
-    # take the single-call path. Default OFF (original single-call behavior).
+    # prefill peak driven by the raw attention output. RoPE SFA checks the
+    # actual query count, including long MTP steps labeled DecodeOnly.
     enable_attn_chunk: bool = False
     # Query-dim chunk size (token count). Each halving yields diminishing
     # returns because the operator workspace is a constant floor; too small a
@@ -795,6 +802,8 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.ffn_chunk_size <= 0 or self.attention_chunk_size <= 0:
+            raise ValueError("ffn_chunk_size and attention_chunk_size must be positive")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
@@ -829,6 +838,10 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if (self.enable_ffn_chunking or self.enable_attention_chunking) and not vc.model_config.enforce_eager:
+            raise ValueError("FFN and extended attention chunking require enforce_eager=True")
+        if self.enable_attention_chunking and vc.parallel_config.decode_context_parallel_size != 1:
+            raise ValueError("Extended attention chunking requires decode_context_parallel_size=1")
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:

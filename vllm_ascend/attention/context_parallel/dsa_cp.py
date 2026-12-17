@@ -16,6 +16,7 @@ from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.dsa_attn_kv_plan import (
     get_dsa_attn_kv_plan,
 )
+from vllm_ascend.attention.dsa_pcp_chunking import DSAPCPChunk
 from vllm_ascend.attention.dsa_v1 import (
     AscendDSAImpl,
     AscendDSAMetadata,
@@ -54,6 +55,7 @@ class AscendDSAPCPMetadata(AscendDSAMetadata):
     hidden_restore_idx: torch.Tensor
     global_dsa_metadata: AscendDSAMetadata
     pcp_has_global_prefill: bool = False
+    pcp_global_chunks: tuple[DSAPCPChunk, ...] = ()
 
     @classmethod
     def from_local_metadata(
@@ -118,6 +120,8 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
             device=device,
         )
         self._global_rope_buffers: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
+
+        self._pcp_global_chunk_builders: list[dsa_v1._DSAChunkMetadataBuilder] = []
 
     @classmethod
     def get_cudagraph_support(
@@ -472,13 +476,41 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
         if not needs_global_metadata:
             return local_dsa_metadata
 
-        return AscendDSAPCPMetadata.from_local_metadata(
+        result = AscendDSAPCPMetadata.from_local_metadata(
             local_dsa_metadata,
             local_common_attn_metadata.num_input_tokens,
             pcp_context.hidden_restore_idx,
             global_dsa_metadata,
             pcp_has_global_prefill=has_prefill,
         )
+
+        # Only text causal prefill. The global KV writes and local queries
+        # have different request layouts, especially under DualChunkSwap.
+        if (
+            getattr(self, "_attention_chunk_size", 0) > 0
+            and has_prefill
+            and not full_graph_mode
+            and not pcp_context.global_batch.is_dummy
+            and common_attn_metadata.causal is True
+            and self.model_config.hf_config.model_type == "deepseek_v4"
+            and not getattr(self.model_config.hf_config, "vision_n_layers", 0)
+            and not getattr(common_attn_metadata, "mm_req_doc_ranges", None)
+            and self.vllm_config.kv_transfer_config is None
+            and getattr(self.speculative_config, "method", None) != "dspark"
+            and global_dsa_metadata.num_decodes == 0
+            and global_common_attn_metadata.seq_lens_cpu is not None
+            and (
+                local_common_attn_metadata._seq_lens_cpu is not None
+                or local_common_attn_metadata.seq_lens_cpu is not None
+            )
+        ):
+            result.pcp_global_chunks = self._build_token_chunks(
+                global_common_attn_metadata, self._pcp_global_chunk_builders
+            )
+            result.query_chunks = self._build_token_chunks(
+                local_common_attn_metadata, self._local_chunk_builders, cache_scope="local"
+            )
+        return result
 
     def enable_device_metadata(self) -> None:
         self._device_metadata_enabled = True
@@ -601,7 +633,12 @@ class AscendDSAPCPImpl(AscendDSAImpl):
         prepared_query = None
         query_streams = None
         try:
-            if self.pcp_q_projection_overlap and pcp_metadata.pcp_has_global_prefill and actual_tokens > 0:
+            if (
+                self.pcp_q_projection_overlap
+                and pcp_metadata.pcp_has_global_prefill
+                and actual_tokens > 0
+                and len(pcp_metadata.query_chunks) == 0
+            ):
                 req_metadata = dsa_v1._require_req_metadata(common)
                 current_stream = torch.npu.current_stream()
                 query_stream = dsa_v1.dsv4_dsa_overlap_stream()
@@ -623,45 +660,17 @@ class AscendDSAPCPImpl(AscendDSAImpl):
                 pcp_metadata,
             )
 
-            global_dsa_metadata_by_prefix = {}
-            for cache_prefix, metadata in attn_metadata.items():
-                assert isinstance(metadata, AscendDSAPCPMetadata)
-                global_dsa_metadata_by_prefix[cache_prefix] = metadata.global_dsa_metadata
-            global_layer_metadata = self._get_layer_metadata(
-                layer_name,
-                global_dsa_metadata_by_prefix,
-            )
-
-            cmp_kv, swa_kv, state_cache, _, _, _ = DeviceOperator.unpack_dsa_forward_kv_cache(
-                kv_cache, self.compress_ratio
-            )
-
-            self._update_global_swa_cache(
-                layer_name,
-                global_hidden_states,
-                swa_kv,
-                global_layer_metadata.swa,
-            )
-            if self.compress_ratio > 1:
-                compressor_metadata = global_layer_metadata.compressor
-                assert compressor_metadata is not None
-                assert cmp_kv is not None
-                assert state_cache is not None
-                self._update_global_compressor_cache(
-                    global_hidden_states,
-                    compressor_metadata,
-                    cmp_kv,
-                    state_cache,
-                )
-
-                if self.compress_ratio == 4:
-                    indexer_metadata = global_layer_metadata.indexer
-                    assert indexer_metadata is not None
-                    self._update_global_indexer_cache(
-                        global_hidden_states,
-                        kv_cache,
-                        indexer_metadata,
+            # All gathers stay outside both loops, also on empty local ranks.
+            chunks = pcp_metadata.pcp_global_chunks
+            if len(chunks) > 0:
+                for index, chunk in enumerate(chunks):
+                    group = self._chunk_metadata(attn_metadata, index, chunk, "pcp_global_chunks")
+                    self._write_global_caches(
+                        layer_name, global_hidden_states[chunk.start : chunk.end], kv_cache, group
                     )
+            else:
+                group = {name: md.global_dsa_metadata for name, md in attn_metadata.items()}
+                self._write_global_caches(layer_name, global_hidden_states, kv_cache, group)
             # Every rank must join the weight gathers, including ranks that return
             # before local attention. Launch after the cache collectives to overlap
             # local attention on nonempty ranks.
@@ -672,6 +681,41 @@ class AscendDSAPCPImpl(AscendDSAImpl):
                 current_stream.wait_stream(query_stream)
         # No tensor is cached on the layer: every invocation owns its outputs.
         return True, prepared_query
+
+    def _write_global_caches(self, layer_name, global_hidden_states, kv_cache, global_dsa_metadata_by_prefix):
+        global_layer_metadata = self._get_layer_metadata(
+            layer_name,
+            global_dsa_metadata_by_prefix,
+        )
+
+        cmp_kv, swa_kv, state_cache, _, _, _ = DeviceOperator.unpack_dsa_forward_kv_cache(kv_cache, self.compress_ratio)
+
+        self._update_global_swa_cache(
+            layer_name,
+            global_hidden_states,
+            swa_kv,
+            global_layer_metadata.swa,
+        )
+        if self.compress_ratio > 1:
+            compressor_metadata = global_layer_metadata.compressor
+            assert compressor_metadata is not None
+            assert cmp_kv is not None
+            assert state_cache is not None
+            self._update_global_compressor_cache(
+                global_hidden_states,
+                compressor_metadata,
+                cmp_kv,
+                state_cache,
+            )
+
+            if self.compress_ratio == 4:
+                indexer_metadata = global_layer_metadata.indexer
+                assert indexer_metadata is not None
+                self._update_global_indexer_cache(
+                    global_hidden_states,
+                    kv_cache,
+                    indexer_metadata,
+                )
 
     def _gather_and_restore_hidden_states(
         self,
