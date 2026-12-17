@@ -24,6 +24,7 @@ import json
 import math
 import os
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,7 @@ import regex as re
 import torch
 import torch_npu  # noqa: F401
 from packaging.version import InvalidVersion, Version
+from safetensors import safe_open
 from safetensors.torch import load_file
 from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
@@ -466,6 +468,11 @@ def is_internal_npu_format(tensor: torch.Tensor) -> bool:
     if tensor.device.type != "npu":
         return False
     return int(torch_npu.get_npu_format(tensor)) not in (0, ACL_FORMAT_FRACTAL_ND)
+
+
+def transpose_expert_weight_last_two_dims(weight: torch.Tensor) -> torch.Tensor:
+    """Swap the last two dims into the NPU runtime layout."""
+    return weight.transpose(-2, -1).contiguous()
 
 
 # NZ conversion policy:
@@ -1093,6 +1100,16 @@ def oproj_tp_enable() -> bool:
     return get_ascend_config().finegrained_tp_config.oproj_tensor_parallel_size > 1
 
 
+def dspark_mlp_tp_enable(vllm_config: VllmConfig) -> bool:
+    """Qwen3-based DSpark dense MLPs share the O-projection TP group."""
+    speculative = getattr(vllm_config, "speculative_config", None)
+    if speculative is None or speculative.method != "dspark" or not oproj_tp_enable():
+        return False
+    draft = getattr(speculative, "draft_model_config", None)
+    architectures = getattr(getattr(draft, "hf_config", None), "architectures", None) or ()
+    return any(name in ("Qwen3DSparkModel", "Qwen3OmniDSparkModel") for name in architectures)
+
+
 def shared_expert_tp_enable() -> bool:
     return get_ascend_config().finegrained_tp_config.shared_expert_tensor_parallel_size > 1
 
@@ -1254,16 +1271,22 @@ def has_rope(vllm_config: VllmConfig):
     return _HAS_ROPE
 
 
+_SUPER_KERNEL_SCOPE_ACTIVE: ContextVar[bool] = ContextVar("super_kernel_scope_active", default=False)
+
+
 @contextmanager
-def super_kernel_scope(scope: str, enabled: bool):
-    if not enabled:
+def super_kernel_scope(scope: str | None, enabled: bool):
+    # Only emit exclusions inside a named SuperKernel capture scope.
+    if not enabled or (scope is None and not _SUPER_KERNEL_SCOPE_ACTIVE.get()):
         yield
         return
 
     torch.npu.super_kernel_scope_begin(scope)
+    token = _SUPER_KERNEL_SCOPE_ACTIVE.set(scope is not None)
     try:
         yield
     finally:
+        _SUPER_KERNEL_SCOPE_ACTIVE.reset(token)
         torch.npu.super_kernel_scope_end(scope)
 
 
@@ -1465,6 +1488,7 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
 
     Returns False when hierarchy comm is enabled because hierarchy requires
     global_bs=0 (uniform tokens), which is incompatible with skipping allreduce.
+    FT-enabled MoE consumers also retain coordination across recovery batches.
 
     Recomputed per call (no memoization): potential_max_tokens is a set/get global
     computed once in init, and select_moe_comm_method is just config lookups, so
@@ -1495,6 +1519,11 @@ def should_skip_allreduce_across_dp_group(vllm_config: VllmConfig, is_draft_mode
     # Only applicable to MoE models on KV consumer ranks.
     is_kv_consumer = vllm_config.kv_transfer_config is not None and vllm_config.kv_transfer_config.is_kv_consumer
     if not is_kv_consumer:
+        return False
+
+    # Recovery can mix prefill/recompute and dummy batches across MoE DP ranks.
+    # Keep their graph and communication choices coordinated for every FT policy.
+    if getattr(getattr(vllm_config, "parallel_config", None), "enable_fault_tolerance", False):
         return False
 
     from vllm_ascend.ascend_forward_context import select_moe_comm_method, use_cann_megamoe
@@ -1540,6 +1569,22 @@ def is_c8_mxfp_kv_quant(vllm_config: VllmConfig) -> bool:
     # a missing cache_config means the mxfp8 KV cache dtype is not enabled.
     cache_config = getattr(vllm_config, "cache_config", None)
     return cache_config is not None and cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
+
+
+def is_qfa_int8_kv_quant(vllm_config: VllmConfig | None) -> bool:
+    """Weight-driven: the ModelSlim config detects QK_INT8_DYNAMIC_V_INT8.
+
+    Combines the ``--kv-cache-dtype int8`` switch (checked from the
+    parameter, not the global config context) with the checkpoint's
+    per-layer quant_type declaration.
+    """
+    if vllm_config is None:
+        return False
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if cache_config is None or cache_config.cache_dtype != "int8":
+        return False
+    quant_config = getattr(vllm_config, "quant_config", None)
+    return bool(getattr(quant_config, "enable_qfa_int8_quant", False))
 
 
 # HIF8 C8 for sparse-attention MLA models (e.g. GLM-5.3-Flash): both the latent
@@ -1981,7 +2026,7 @@ def get_compressed_pos_and_indices(
 
         # Note(qcs): some models use compress_ratio=0 as non-compression tag.
         if compress_ratio > 1:
-            compressed_historical_len = num_computed_tokens // compress_ratio
+            compressed_historical_len: np.ndarray = num_computed_tokens // compress_ratio
             compressed_total_len = (num_computed_tokens + num_scheduled_tokens) // compress_ratio
         else:
             compressed_historical_len = num_computed_tokens
@@ -1997,7 +2042,7 @@ def get_compressed_pos_and_indices(
             pos_starts - prefix_offsets, num_new_compressed_pos
         )
 
-        req_indices_compressed = np.repeat(arrange_np, num_new_compressed_pos)
+        req_indices_compressed: np.ndarray = np.repeat(arrange_np, num_new_compressed_pos)
         req_indices_compressed_list.append(req_indices_compressed)
         positions_compressed_list.append(compressed_pos_ids)
         num_scheduled_tokens_compressed_list.append(num_new_compressed_pos)
@@ -2064,6 +2109,20 @@ def enable_sfa(vllm_config) -> bool:
     return hasattr(hf_text_config, "index_topk") and not hasattr(hf_text_config, "compress_ratios")
 
 
+def get_optional_path(model_path: str) -> Path:
+    return Path(model_path) / "optional"
+
+
+def _has_global_rotation_tensor(optional_path: Path) -> bool:
+    for weights_path in optional_path.rglob("*.safetensors"):
+        if weights_path.is_file():
+            with safe_open(weights_path, framework="pt") as weights:
+                tensor_keys = weights.keys()
+            if "global_rotation" in tensor_keys:
+                return True
+    return False
+
+
 def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     quant_config = vllm_config.quant_config
     if quant_config is None:
@@ -2073,6 +2132,11 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     try:
         rotation_relative_path = quant_description["optional"]["quarot"]["rotation_map"]["global_rotation"]
     except (KeyError, TypeError):
+        if _has_global_rotation_tensor(get_optional_path(target_model_path)):
+            raise ValueError(
+                f"Invalid model weights for {target_model_path}. "
+                "quant_model_description.json is missing optional.quarot.rotation_map.global_rotation."
+            ) from None
         return None
     return Path(target_model_path) / rotation_relative_path
 

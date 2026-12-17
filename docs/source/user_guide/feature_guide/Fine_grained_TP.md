@@ -30,7 +30,7 @@ Fine-grained TP is designed for the **decode instance** of PD separation, where 
 | ------------- | ----- | ----- | ------- | ------ |
 | **embedding** | ✅     | ✅     | ✅       | ✅      |
 | **o_proj**    | ❌     | ✅     | ❌       | ✅      |
-| **mlp**       | ❌     | ✅     | ❌       | ✅      |
+| **MLP**       | ❌     | ✅     | ❌       | ✅      |
 | **LM head**   | ✅     | ✅     | ✅       | ✅      |
 | **QKV IProj** | ✅     | ✅     | ❌       | ✅      |
 | **G Proj**    | ❌     | ✅     | ❌       | ✅      |
@@ -63,15 +63,42 @@ The restriction comes from the sharding axis: fine-grained TP shards weights acr
 
 Within a qualifying MoE model, `mlp_tensor_parallel_size` shards the dense MLP layers — for example, the first three dense layers of DeepSeek-R1; the routed experts of the MoE layers are sharded by expert parallelism instead, and shared experts stay replicated.
 
+#### Qwen3-based DSpark Draft MLP
+
+For `Qwen3DSparkModel` and `Qwen3OmniDSparkModel` drafts, including GQA drafts
+used with Kimi K3.1, the dense draft MLP follows the existing
+`oproj_tensor_parallel_size` setting. For example, setting it to `16` shards
+both draft attention output projections and draft MLPs over the same 16-rank
+DP-axis group. No separate draft MLP option is required. Setting it to `0` or
+`1` disables both draft projection layouts; `mlp_tensor_parallel_size` still
+controls the target model's dense MLP independently.
+
+Each draft MLP gathers the group’s token rows, applies its gate/up intermediate
+channel shards and down-projection shard, then reduce-scatters results back to
+the original request owners. Gate and up weights are sharded separately before
+SwiGLU. Draft layer IDs are not classified using the target's MoE layer rules.
+
+The existing [o_proj / MLP preconditions](#preconditions-for-o_proj-mlp-tp)
+apply. The intermediate size must be divisible by the configured TP size.
+Draft DP metadata and query-pass decisions remain synchronized, including
+idle owners and local `K=0`, so all peers join the same collectives. This
+support applies to the Qwen3-based dense DSpark adapter, not to routed or
+shared-expert projections in other draft architectures.
+
+Weight memory per device decreases with the configured size, but latency does
+not scale by that factor: gathering other owners' token rows preserves the
+per-rank GEMM FLOP count and adds communication. Measure end-to-end latency
+and acceptance under the same workload when evaluating the change.
+
 #### Preconditions for o_proj / MLP TP
 
 `oproj_tensor_parallel_size > 1` and `mlp_tensor_parallel_size > 1` are validated at startup and require all of the following (invalid configurations fail at config load with an explicit error):
 
-- a MoE model with `tensor_parallel_size == 1` (and a `data_parallel_size` that the TP size evenly divides);
-- a P/D-disaggregated deployment, on the decode (D) node only (`kv_role = kv_consumer`);
-- the recompute scheduler: `scheduler_config.recompute_scheduler_enable = true` in `--additional-config` (it keeps decode-node steps decode-shaped);
-- `PreemptOffloadConnector` in the KV connector chain — combine the P/D transfer connector (e.g. `MooncakeConnectorV1`) and `PreemptOffloadConnector` via `MultiConnector` (a preempted request must not return to the prefill node: the recomputed KV loses precision); see the [Preempt Offload Guide](preempt_offload_connector.md);
-- a graph mode: do not start the instance with `--enforce-eager`;
+- a MoE model with `tensor_parallel_size == 1` (and a `data_parallel_size` that the TP size evenly divides).
+- a P/D-disaggregated deployment, on the decode (D) node only (`kv_role = kv_consumer`).
+- the recompute scheduler: `scheduler_config.recompute_scheduler_enable = true` in `--additional-config` (it keeps decode-node steps decode-shaped).
+- `PreemptOffloadConnector` in the KV connector chain — combine the P/D transfer connector (e.g. `MooncakeConnectorV1`) and `PreemptOffloadConnector` via `MultiConnector` (a preempted request must not return to the prefill node: the recomputed KV loses precision); see the [Preempt Offload Guide](preempt_offload_connector.md).
+- a graph mode: do not start the instance with `--enforce-eager`.
 - `prefill_context_parallel_size == 1`.
 
 If the largest cudagraph capture size does not cover the largest decode-shaped step (`min(max_num_batched_tokens, max_num_seqs * (1 + num_speculative_tokens))`), both `oproj_tensor_parallel_size` and `mlp_tensor_parallel_size` are **disabled automatically at startup with a warning**, and the deployment still starts without them; raise `max_cudagraph_capture_size` to re-enable. At runtime, a step dispatched outside the captured graphs fails loudly with an explicit error instead of silently hanging the cross-DP collectives.
@@ -104,7 +131,7 @@ LM head TP works with EAGLE, DFlash, DFlash2, and DSpark draft models. DFlash2 a
 
 A few combinations are not aligned with the group-row padding yet and fail fast at construction with an explicit error stating the reason:
 
-- LiLiCorr draft models;
+- LiLiCorr draft models.
 - `use_local_argmax_reduction`.
 
 Prompt logprobs is also not supported with LM head TP: a request asking for prompt logprobs fails with an explicit error at sampling time.
@@ -195,9 +222,8 @@ vllm serve vllm-ascend/DeepSeek-R1-W8A8 \
     }'
 ```
 
-```{note}
-Scenario 2 must run in graph mode (do not pass `--enforce-eager`), and its prefill node keeps a plain producer configuration (e.g. `MooncakeConnectorV1` with `kv_role = kv_producer`). See the [Preempt Offload Guide](preempt_offload_connector.md) for the `PreemptOffloadConnector` parameters and the P/D disaggregation tutorials for the end-to-end deployment.
-```
+!!!note
+    Scenario 2 must run in graph mode (do not pass `--enforce-eager`), and its prefill node keeps a plain producer configuration (e.g. `MooncakeConnectorV1` with `kv_role = kv_producer`). See the [Preempt Offload Guide](preempt_offload_connector.md) for the `PreemptOffloadConnector` parameters and the P/D disaggregation tutorials for the end-to-end deployment.
 
 #### Scenario 3 — QKV IProj TP on a GLM-5.3-Flash decode node
 
@@ -332,7 +358,7 @@ Requirements:
   decode step, including speculative-token slots. Idle ranks still participate
   with the graph's padded token capacity. Eager runtime dispatch is rejected.
 - Recompute scheduler and `PreemptOffloadConnector` in the connector chain,
-  configured as in the [preempt offload guide](preempt_offload_connector.md).
+  configured as in the [Preempt Offload Guide](preempt_offload_connector.md).
 - `enable_shared_expert_dp=false`; replicated shared weights and this sharding
   mode are mutually exclusive. LoRA is not supported by this mode.
 

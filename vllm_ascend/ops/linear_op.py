@@ -35,6 +35,9 @@ Row parallel op follows a similar approach - inherit from RowColumnParallelOp an
 get_row_parallel_op.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 
 import regex as re
@@ -60,6 +63,20 @@ from vllm_ascend.utils import (
     shared_expert_dp_enabled,
     shared_expert_tp_enable,
 )
+
+# Only model construction reads this marker. Store the selected group on each
+# linear op before weight allocation, without changing the target configuration.
+_DSPARK_MLP_TP_CONTEXT: ContextVar[bool] = ContextVar("dspark_mlp_tp", default=False)
+
+
+@contextmanager
+def dspark_mlp_tp_context() -> Iterator[None]:
+    """Construct Qwen3 DSpark dense MLPs with the draft O-projection layout."""
+    token = _DSPARK_MLP_TP_CONTEXT.set(True)
+    try:
+        yield
+    finally:
+        _DSPARK_MLP_TP_CONTEXT.reset(token)
 
 
 class CustomLinearOp:
@@ -346,6 +363,18 @@ class MLPRowParallelOp(CustomRowParallelOp):
         return output, output_bias
 
 
+class DSparkMLPColumnParallelOp(MLPColumnParallelOp):
+    @property
+    def comm_group(self):
+        return get_otp_group()
+
+
+class DSparkMLPRowParallelOp(MLPRowParallelOp):
+    @property
+    def comm_group(self):
+        return get_otp_group()
+
+
 class DSV4OProjColumnParallelOp(CustomColumnParallelOp):
     @property
     def comm_group(self):
@@ -396,14 +425,27 @@ class OProjRowParallelOp(CustomRowParallelOp):
         # Prepare tensors for all-to-all communication
         local_batch_size = input_parallel.size(0)
         chunk_size = self.input_size_per_partition
-        total_batch_size = local_batch_size * self.tp_size
 
         # Reshape tensor for efficient cross-device transfer:
         # [batch, dim] -> [tp_size, batch, chunk] -> flattened
         send_buf = input_parallel.reshape(-1, self.tp_size, chunk_size).transpose(0, 1).contiguous().view(-1)
+        return self.apply_from_send_buf(send_buf, local_batch_size)
 
-        # Create receive buffer
-        recv_buf = torch.empty(total_batch_size * chunk_size, dtype=input_parallel.dtype, device=input_parallel.device)
+    def apply_from_send_buf(
+        self,
+        send_buf: torch.Tensor,
+        local_batch_size: int,
+    ) -> tuple[torch.Tensor, Parameter | None]:
+        # The caller supplies a flattened [tp, capacity, chunk] buffer.
+        chunk_size = self.input_size_per_partition
+        total_batch_size = local_batch_size * self.tp_size
+        expected_numel = total_batch_size * chunk_size
+        if send_buf.ndim != 1 or not send_buf.is_contiguous() or send_buf.numel() != expected_numel:
+            raise ValueError(
+                f"send_buf must be a contiguous 1-D tensor with {expected_numel} elements, "
+                f"got shape {tuple(send_buf.shape)} and stride {send_buf.stride()}"
+            )
+        recv_buf = torch.empty(expected_numel, dtype=send_buf.dtype, device=send_buf.device)
 
         # Perform all-to-all communication
         dist.all_to_all_single(recv_buf, send_buf, group=self.comm_group.device_group)
@@ -416,7 +458,7 @@ class OProjRowParallelOp(CustomRowParallelOp):
 
         # otp-specific: Combine partial results across devices
         output = self.comm_group.reduce_scatter(output_parallel, dim=0)
-        output = output.view(input_.shape[0], self.layer.output_size)
+        output = output.view(local_batch_size, self.layer.output_size)
 
         # Handle bias return based on configuration
         output_bias = self.bias if self.skip_bias_add else None
@@ -433,6 +475,8 @@ def _is_shared_expert_layer(prefix: str) -> bool:
 
 
 def _get_column_parallel_op(prefix, layer) -> MLPColumnParallelOp | DSV4OProjColumnParallelOp | None:
+    if _DSPARK_MLP_TP_CONTEXT.get() and prefix.endswith(".mlp.gate_up_proj"):
+        return DSparkMLPColumnParallelOp(layer) if oproj_tp_enable() else None
     if "wo_a" in prefix and oproj_tp_enable():
         return DSV4OProjColumnParallelOp(layer)
     if "gate_up_proj" in prefix and mlp_tp_enable() and not is_moe_layer(prefix):
@@ -441,6 +485,8 @@ def _get_column_parallel_op(prefix, layer) -> MLPColumnParallelOp | DSV4OProjCol
 
 
 def _get_row_parallel_op(prefix, layer) -> MLPRowParallelOp | OProjRowParallelOp | DSV4OProjRowParallelOp | None:
+    if _DSPARK_MLP_TP_CONTEXT.get() and prefix.endswith(".mlp.down_proj"):
+        return DSparkMLPRowParallelOp(layer) if oproj_tp_enable() else None
     if "wo_b" in prefix and oproj_tp_enable():
         return DSV4OProjRowParallelOp(layer)
     if "down_proj" in prefix and mlp_tp_enable() and not is_moe_layer(prefix):
@@ -465,6 +511,8 @@ def get_parallel_op(disable_tp, prefix, layer, direct):
         # must not force replication here.
         if shared_expert_dp_enabled():
             return None, 0, 1
+        # Shared weights never use dense MLP TP.
+        return None, get_tp_group().rank_in_group, get_tp_group().world_size
     elif disable_tp:
         return None, 0, 1
     custom_op: (

@@ -8,6 +8,7 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from safetensors.torch import save_file
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -670,6 +671,34 @@ class TestGetCacheScaleMapper(TestBase):
             return_value=SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="mxfp8")),
         )
 
+    def test_qfa_int8_quant_flag_detected_from_per_layer_quant_type(self):
+        config = AscendModelSlimConfig(
+            {
+                "model.layers.3.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8",
+                "model.layers.0.linear_attn.quant_type": "W8A8_DYNAMIC",
+            }
+        )
+        self.assertTrue(config.enable_qfa_int8_quant)
+
+    def test_qfa_int8_quant_flag_false_without_declaration(self):
+        config = AscendModelSlimConfig(
+            {
+                "model.layers.0.linear_attn.quant_type": "W8A8_DYNAMIC",
+                "kv_cache_type": "C8",
+            }
+        )
+        self.assertFalse(config.enable_qfa_int8_quant)
+
+    def test_qfa_int8_quant_flag_refreshes_on_reassignment(self):
+        # External code (e.g. qwen4_exp/mtp.py) rebuilds quant_description
+        # wholesale; the derived flag must follow without an explicit rescan.
+        config = AscendModelSlimConfig({"model.layers.3.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8"})
+        self.assertTrue(config.enable_qfa_int8_quant)
+        config.quant_description = {"model.layers.3.self_attn.quant_type": "W8A8_DYNAMIC"}
+        self.assertFalse(config.enable_qfa_int8_quant)
+        config._update_quant_description({"mtp.layers.0.self_attn.quant_type": "QK_INT8_DYNAMIC_V_INT8"})
+        self.assertTrue(config.enable_qfa_int8_quant)
+
     def test_mxfp_c8_recipe_detected_from_per_layer_quant_type(self):
         # Newer ModelSlim checkpoints drop the model-wide kv_cache_type and
         # state the recipe per layer instead; only full-attention layers of a
@@ -769,6 +798,25 @@ class TestGetRotationPath(TestBase):
         )
 
         self.assertIsNone(get_rotation_path(vllm_config))
+
+    def test_optional_safetensors_with_missing_rotation_map(self):
+        with tempfile.TemporaryDirectory() as directory:
+            optional_path = Path(directory) / "optional"
+            rotation_dir = optional_path / "rotation"
+            rotation_dir.mkdir(parents=True)
+            vllm_config = SimpleNamespace(
+                quant_config=SimpleNamespace(quant_description={}),
+                model_config=SimpleNamespace(model=directory),
+            )
+
+            save_file({"rot.weight": torch.ones(1)}, optional_path / "mtp.safetensors")
+            self.assertIsNone(get_rotation_path(vllm_config))
+
+            save_file({"global_rotation": torch.eye(2)}, rotation_dir / "weights.safetensors")
+            with self.assertRaisesRegex(ValueError, "Invalid model weights") as excinfo:
+                get_rotation_path(vllm_config)
+            self.assertIn(directory, str(excinfo.exception))
+            self.assertIn("optional.quarot.rotation_map.global_rotation", str(excinfo.exception))
 
 
 class TestApplyVllmMapper(TestBase):

@@ -32,13 +32,13 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
-from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
+from vllm_ascend.utils import dspark_mlp_tp_enable, embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
@@ -47,9 +47,13 @@ from vllm_ascend.worker.v2.attn_utils import (
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     detect_draft_attn_architecture,
-    draft_metadata_request_count,
     install_ascend_dflash_input_preparation,
+)
+from vllm_ascend.worker.v2.spec_decode.draft_metadata import (
+    active_draft_request_count,
+    draft_metadata_request_count,
     prepare_draft_fia_lengths,
+    update_draft_attn_metadata,
 )
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import (
@@ -279,9 +283,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # Graph capture builds metadata from the padded request shape.
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
         assert self.input_batch is not None
-        num_reqs = getattr(self, "_draft_metadata_num_reqs", None)
-        if num_reqs is None:
-            num_reqs = self.input_batch.num_reqs
+        num_reqs = active_draft_request_count(self)
         assert 0 <= num_reqs <= num_reqs_padded, "draft requests exceed graph capacity"
         num_tokens_padded = num_reqs_padded * self.num_query_per_req
         # GQA and MLA supply both values inside _build_attn_metadata.
@@ -409,26 +411,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self._update_draft_attn_metadata(attn_metadata, num_reqs_padded)
         return attn_metadata
 
-    def _update_draft_attn_metadata(self, attn_metadata, num_reqs_padded):
-        """Match padded Q lengths and align KV rows only for the FIA backend."""
-        query_lens_list = [(i + 1) * self.num_query_per_req for i in range(num_reqs_padded)]
-        for layer_name, metadata in attn_metadata.items():
-            if getattr(metadata, "external_flashmla", None) is not None:
-                continue
-            decode_metadata = metadata.decode if self.attn_architecture == "MLA" else metadata
-            decode_metadata.actual_seq_lengths_q = query_lens_list
-            # Backend subclasses can use different metadata contracts (e.g.
-            # device-length CANN FlashAttn). Restrict KV trimming to FIA itself.
-            if self.attn_backends[layer_name] is not AscendAttentionBackend:
-                continue
-            # The builder may append a synthetic request for the padded Q tail.
-            # Uniform Q already covers that tail, so discard its extra KV row.
-            decode_metadata.seq_lens_list = decode_metadata.seq_lens_list[:num_reqs_padded]
-            decode_metadata.seq_lens = decode_metadata.seq_lens[:num_reqs_padded]
-            decode_metadata.seq_lens_cpu = decode_metadata.seq_lens_cpu[:num_reqs_padded]
-            if decode_metadata.block_tables is not None:
-                decode_metadata.block_tables = decode_metadata.block_tables[:num_reqs_padded]
-        return attn_metadata
+    _update_draft_attn_metadata = update_draft_attn_metadata
 
     def propose(
         self,
@@ -464,8 +447,12 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
-        if sync_state is not None and not is_profile and (lmhead_tp_enable() or embedding_tp_enable()):
-            # Fine-grained vocabulary collectives need the same query pass on
+        if (
+            sync_state is not None
+            and not is_profile
+            and (lmhead_tp_enable() or embedding_tp_enable() or dspark_mlp_tp_enable(self.vllm_config))
+        ):
+            # Fine-grained vocabulary/MLP collectives need the same query pass on
             # active and idle DP peers. The runner discards local K=0 drafts.
             if getattr(sync_state, "skip_drafts", False):
                 num_speculative_tokens = 0
