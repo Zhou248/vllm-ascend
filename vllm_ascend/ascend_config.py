@@ -35,6 +35,7 @@ from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
+from vllm_ascend.host_submit_config import HostSubmitConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -664,6 +665,8 @@ class AscendConfig:
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
     shared_engram: SharedEngramConfig | None = None
+    # Disable to register POSIX shared memory directly for local V4.1 Engram tables.
+    enable_engram_local_vmm: bool = True
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
     # FULL graphs wait on descriptor-specific external events at consumers.
@@ -732,6 +735,7 @@ class AscendConfig:
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
+    ascend_host_submit: HostSubmitConfig = dataclasses.field(default_factory=HostSubmitConfig)
     ascend_fusion_config: AscendFusionConfig = dataclasses.field(default_factory=AscendFusionConfig)
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
@@ -2081,6 +2085,11 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # instead of letting extra="forbid" report them as typos.
         "gdn_prefill_backend",
         "kda_prefill_backend",
+        # Upstream pipeline planning and per-stage compile cache identity.
+        # Preserve these on VllmConfig; they are not AscendConfig fields.
+        "sawtooth_pipeline",
+        "pp_transport",
+        "sawtooth_stage_identity",
         # Consumed in derive_and_validate as the SP MoE switch. Not an
         # AscendConfig field, so strip it before extra="forbid" validation.
         "enable_flashcomm1",
@@ -2118,6 +2127,14 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "batch_job_sched_config",
     }
     kwargs = {k: v for k, v in additional_config.items() if k not in _NON_USER_INPUT_KEYS}
+    from vllm.distributed.sawtooth import is_sawtooth_enabled
+
+    if is_sawtooth_enabled(vllm_config):
+        # Scoped to Sawtooth: native defaults and compilation mode are unchanged.
+        submit = {field.name: True for field in dataclasses.fields(HostSubmitConfig)
+                  if field.name != "ced_compact_piecewise"}
+        submit.update(kwargs.get("ascend_host_submit", {}))
+        kwargs["ascend_host_submit"] = submit
     unknown_keys = sorted(set(kwargs) - AscendConfig.__dataclass_fields__.keys())
     # vLLM-Omni shares this mapping with the platform plugin. Preserve its
     # extension keys on VllmConfig while excluding them from Ascend validation.
@@ -2147,6 +2164,17 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     # fields at their sentinel defaults.
     new_config.derive_and_validate(vllm_config)
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
+    # Validate the upstream execution contract during platform configuration,
+    # before workers allocate model weights or initialize collectives.
+    from vllm.distributed.sawtooth import (
+        get_sawtooth_plan,
+        is_sawtooth_enabled,
+        validate_sawtooth_capabilities,
+    )
+
+    if is_sawtooth_enabled(vllm_config):
+        get_sawtooth_plan(vllm_config, vllm_config.model_config.get_total_num_hidden_layers())
+        validate_sawtooth_capabilities(vllm_config, new_config)
     new_config.rl_config.apply(new_config)
     new_config.finegrained_tp_config._validate_preconditions(vllm_config)
     new_config.xlite_graph_config._validate_preconditions(vllm_config)

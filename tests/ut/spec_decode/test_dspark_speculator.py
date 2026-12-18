@@ -355,3 +355,8 @@ def test_mla_dcp_draft_uses_exact_device_lengths(monkeypatch, use_flashmla):
         torch.testing.assert_close(lengths, torch.tensor([11, 23, 0], dtype=torch.int32))
     assert not prefilling.any()
     spec.dcp_manager.prepare_draft_dcp_metadata_inputs.assert_not_called()
+
+
+@pytest.fixture(autouse=True)
+def _disable_unconfigured_lmhead_tp_for_cpu_contract(monkeypatch):
+    monkeypatch.setattr("vllm_ascend.worker.v2.spec_decode.dspark.speculator.lmhead_tp_enable", lambda: False)

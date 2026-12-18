@@ -104,6 +104,7 @@ def _pooled_blocked(
     CHUNK_ROWS: tl.constexpr,
     HAS_RES,
     HAS_PREV_ROWS: tl.constexpr,
+    BLOCK_STRIDE: tl.constexpr,
 ):
     """Pool a group in chunks using three passes: max, denominator and weighted sum.
 
@@ -116,7 +117,8 @@ def _pooled_blocked(
     # Keep masked history lanes inside the projection allocation. Ascend may
     # form a DMA address for a masked lane before applying the load mask.
     # The original masks and ring selection still supply all history values.
-    history_ptr = cache_ptr + cache_row * CACHE_SIZE * 2 * HEAD_DIM
+    page_stride = BLOCK_STRIDE if BLOCK_STRIDE else CACHE_SIZE * 2 * HEAD_DIM
+    history_ptr = cache_ptr + cache_row * page_stride
     history_slot_stride = 2 * HEAD_DIM
     if HAS_PREV_ROWS:
         if prev_row_idx >= 0:
@@ -239,6 +241,7 @@ def _pool_kernel(
     NO_PAD: tl.constexpr,
     HAS_PREV_ROWS: tl.constexpr,
     TOKEN_ALIGNED: tl.constexpr = False,
+    BLOCK_STRIDE: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     offs_h = tl.arange(0, HEAD_DIM)
@@ -287,6 +290,7 @@ def _pool_kernel(
                     CHUNK_ROWS,
                     True,
                     HAS_PREV_ROWS,
+                    BLOCK_STRIDE,
                 )
             else:
                 # Read groups without residuals directly if they fit in one block;
@@ -336,6 +340,7 @@ def _pool_kernel(
                         CHUNK_ROWS,
                         False,
                         False,
+                        BLOCK_STRIDE,
                     )
             if TOKEN_ALIGNED:
                 # Keep Aurora's existing RMSNorm outside this kernel. Place
@@ -369,7 +374,9 @@ def _cache_update_kernel(
     CACHE_SIZE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     PROTECT_NULL: tl.constexpr = False,
+    BLOCK_STRIDE: tl.constexpr = 0,
 ):
+    page_stride = BLOCK_STRIDE if BLOCK_STRIDE else CACHE_SIZE * 2 * HEAD_DIM
     pid = tl.program_id(0)
     offs_h = tl.arange(0, HEAD_DIM)
     for task_id in range(pid, total_write_slots, tl.num_programs(0)):
@@ -390,8 +397,8 @@ def _cache_update_kernel(
             cache_row = tl.load(block_table_ptr + batch).to(tl.int64)
             kv_vals = tl.load(kv_ptr + proj_row * HEAD_DIM + offs_h)
             score_vals = tl.load(score_ptr + proj_row * HEAD_DIM + offs_h)
-            tl.store(cache_ptr + (cache_row * CACHE_SIZE + slot) * 2 * HEAD_DIM + offs_h, kv_vals)
-            tl.store(cache_ptr + (cache_row * CACHE_SIZE + slot) * 2 * HEAD_DIM + HEAD_DIM + offs_h, score_vals)
+            tl.store(cache_ptr + cache_row * page_stride + slot * 2 * HEAD_DIM + offs_h, kv_vals)
+            tl.store(cache_ptr + cache_row * page_stride + slot * 2 * HEAD_DIM + HEAD_DIM + offs_h, score_vals)
 
 
 # ============================================================================
@@ -698,6 +705,7 @@ def _write_pcp_ring_rows_kernel(
     NUM_BLOCKS: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
     RING_ROWS: tl.constexpr,
+    BLOCK_STRIDE: tl.constexpr,
 ):
     write_idx = tl.program_id(0)
     columns = tl.arange(0, ROW_WIDTH)
@@ -711,7 +719,15 @@ def _write_pcp_ring_rows_kernel(
             token_offset = tl.load(token_offsets_ptr + write_idx)
             ring_slot = (start_pos + token_offset) % RING_ROWS
             kv_score_row = tl.load(kv_score_rows_ptr + source_row_idx * ROW_WIDTH + columns)
-            tl.store(ring_state_ptr + (block_idx * RING_ROWS + ring_slot) * ROW_WIDTH + columns, kv_score_row)
+            tl.store(ring_state_ptr + block_idx * BLOCK_STRIDE + ring_slot * ROW_WIDTH + columns, kv_score_row)
+
+
+def _ring_page_stride(state):
+    # MRV2 may pad physical blocks. Writes must update the original pool.
+    rows, width = state.shape[1:]
+    if state.stride(1) != width or state.stride(2) != 1 or state.stride(0) < rows * width:
+        raise ValueError(f"Unsupported compressor ring layout: {state.shape}, {state.stride()}")
+    return state.stride(0)
 
 
 def write_pcp_ring_rows(
@@ -731,6 +747,7 @@ def write_pcp_ring_rows(
             NUM_BLOCKS=ring_state.shape[0],
             ROW_WIDTH=ring_state.shape[-1],
             RING_ROWS=STATE_RING_ROWS,
+            BLOCK_STRIDE=_ring_page_stride(ring_state),
         )
 
 
@@ -759,7 +776,9 @@ def compressor_from_projected(
         raise ValueError("Expected token-aligned BF16 pooled output")
     if metadata.dtype != torch.int32 or metadata.ndim != 2 or metadata.shape[0] != 5:
         raise ValueError("Expected INT32 [5, requests] device metadata")
-    tensors = [kv, scores, state_cache, metadata, out]
+    page_stride = _ring_page_stride(state_cache)
+    kv, scores, metadata = kv.contiguous(), scores.contiguous(), metadata.contiguous()
+    tensors = [kv, scores, metadata, out]
     if (prev_rows is None) != (prev_row_indices is None):
         raise ValueError("Expected both gathered rows and predecessor indices, or neither")
     if prev_rows is not None:
@@ -767,10 +786,11 @@ def compressor_from_projected(
             raise ValueError("Expected FP32 [gathered rows, 2*width] projections")
         if prev_row_indices.dtype != torch.int64 or prev_row_indices.shape != (metadata.shape[1],):
             raise ValueError("Expected one INT64 predecessor index per local chunk")
+        prev_rows, prev_row_indices = prev_rows.contiguous(), prev_row_indices.contiguous()
         tensors.extend((prev_rows, prev_row_indices))
     if not all(t.is_contiguous() for t in tensors):
         raise ValueError("Compressor requires contiguous projections, ring pages and controls")
-    if not all(t.device == kv.device for t in tensors):
+    if state_cache.device != kv.device or not all(t.device == kv.device for t in tensors):
         raise ValueError("Compressor tensors must share one device")
     if num_cores <= 0 or not 0 <= max_query_len <= tokens:
         raise ValueError("Invalid compressor launch bounds")
@@ -807,6 +827,7 @@ def compressor_from_projected(
         NO_PAD=True,
         HAS_PREV_ROWS=prev_rows is not None,
         TOKEN_ALIGNED=True,
+        BLOCK_STRIDE=page_stride,
     )
     if prev_rows is not None:
         return out
@@ -823,5 +844,6 @@ def compressor_from_projected(
         CACHE_SIZE=STATE_RING_ROWS,
         HEAD_DIM=width,
         PROTECT_NULL=True,
+        BLOCK_STRIDE=page_stride,
     )
     return out

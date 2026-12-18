@@ -11,7 +11,7 @@ from __future__ import annotations
 import typing
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
 from typing import Any
@@ -30,6 +30,8 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.sawtooth import get_sawtooth_plan
+from vllm.model_executor.models.sawtooth import SawtoothModelMixin
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
@@ -687,9 +689,11 @@ class V41PPCacheHandler(PPDependencyTransport):
     Compressor rings, SWA and Engram state stay with their owning layers.
     """
 
-    def __init__(self, vllm_config, config, prefix, incoming, outgoing, shared):
+    def __init__(self, vllm_config, config, prefix, incoming, outgoing, shared, *, group_id=None):
         super().__init__()
         self.name = prefix + ".pp_dependencies"
+        if group_id is not None:
+            self.name += f".group_{group_id}"
         self.scatter_cache_rows = scatter_cache_sk
         self.incoming = incoming
         self.outgoing = outgoing
@@ -766,6 +770,25 @@ class V41PPCacheHandler(PPDependencyTransport):
                     layers[folded_prefix].kv_cache,
                     pp_cache_write_metadata(metadata[index_prefix]).slot_mapping,
                 )
+
+
+def sawtooth_cache_boundaries(topology, stages):
+    """Mirror persistent source KV once per peer. Per-batch selections travel on each live edge."""
+    raw = topology.pp_boundaries(tuple((stage.start_layer, stage.end_layer) for stage in stages))
+    if {stage.owner_rank for stage in stages} != {0, 1}:
+        raise ValueError("V4.1 sawtooth cache transport currently supports two physical stages")
+    result = []
+    for stage, boundary in zip(stages, raw):
+        remote_sources = tuple(
+            source for source in boundary.cache_sources
+            if stage.start_layer <= source < stage.end_layer and any(
+                other.owner_rank != stage.owner_rank
+                and any(other.start_layer <= layer < other.end_layer for layer in topology.kv_consumers(source))
+                for other in stages[stage.group_id + 1:]
+            )
+        )
+        result.append(replace(boundary, cache_sources=remote_sources))
+    return tuple(result)
 
 
 def make_pp_cache_transport(vllm_config, config, prefix, start_layer, end_layer, shared, topology: DeepseekV41Topology):
@@ -1133,6 +1156,31 @@ class DeepseekV41DecoderLayer(nn.Module):
         x = self.input_layernorm(x)
         self.self_attn.write_kv(x)
 
+    def prepare_compact_attention(self, hidden_states, pre_mix):
+        x, attn_post, attn_comb, attn_pre = self.hc_pre(
+            hidden_states,
+            self.hc_attn_fn,
+            self.hc_attn_scale,
+            self.hc_attn_base,
+            pre_mix,
+        )
+        x = self.input_layernorm(x)
+        return x, attn_post, attn_comb, attn_pre
+
+    def prepare_compact_ffn(self, x, residual, attn_post, attn_comb, attn_pre):
+        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
+
+        residual = hidden_states
+        x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
+            hidden_states,
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            attn_pre,
+        )
+        x = self.post_attention_layernorm(x)
+        return residual, x, ffn_post, ffn_comb, ffn_pre
+
     def forward(
         self,
         positions,
@@ -1195,6 +1243,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         self.use_sequence_parallel_moe = vllm_config.parallel_config.use_sequence_parallel_moe
 
         self.vocab_size = config.vocab_size
+        self.sawtooth_plan = get_sawtooth_plan(vllm_config, config.num_hidden_layers)
+        self.sawtooth_dtype = vllm_config.model_config.dtype
         if hasattr(config, "index_topk"):
             topk_tokens = config.index_topk
             topk_indices_buffer = torch.empty(
@@ -1225,6 +1275,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 vllm_config, prefix, config=config, topk_indices_buffer=topk_indices_buffer
             ),
             prefix=f"{prefix}.layers",
+            sawtooth_plan=self.sawtooth_plan,
         )
         self.has_engram = self.has_engram and bool(self.local_engram_layer_ids)
         self._oproj_buffer_pool = OProjBufferPool()
@@ -1292,9 +1343,41 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         for layer in self.layers:
             if isinstance(layer, DeepseekV41DecoderLayer):
                 layer.self_attn.shared_state = self.shared_attention_state
-        self.pp_cache_transport = make_pp_cache_transport(
-            vllm_config, config, prefix, self.start_layer, self.end_layer, self.shared_attention_state, topology
-        )
+        self.pp_cache_transport = None
+        if self.sawtooth_plan is None:
+            self.pp_cache_transport = make_pp_cache_transport(
+                vllm_config, config, prefix, self.start_layer, self.end_layer, self.shared_attention_state, topology
+            )
+        else:
+            boundaries = sawtooth_cache_boundaries(topology, self.sawtooth_plan.stages)
+            self.stage_transports = nn.ModuleDict()
+            self.stage_states = {}
+            self.stage_cache_layer_names = {}
+            for stage in self.sawtooth_plan.local_stages(get_pp_group().rank_in_group):
+                group = stage.group_id
+                shared = DeepseekV41SharedAttentionState(
+                    torch.empty_like(self.topk_indices_buffer),
+                    torch.empty_like(candidate_buffer),
+                    torch.empty_like(candidate_lengths),
+                    torch.empty_like(topk_lengths),
+                )
+                self.stage_states[group] = shared
+                for layer in self.layers[stage.start_layer:stage.end_layer]:
+                    layer.self_attn.shared_state = shared
+                incoming = boundaries[group-1] if not stage.is_first else V41PPBoundaryPlan(stage.start_layer)
+                outgoing = boundaries[group] if not stage.is_last else V41PPBoundaryPlan(stage.end_layer)
+                transport = V41PPCacheHandler(
+                    vllm_config, config, prefix, incoming, outgoing, shared, group_id=group
+                )
+                self.stage_transports[str(group)] = transport
+                sources = set(incoming.cache_sources + outgoing.cache_sources)
+                sources.update(role.kv_source_layer for role in topology.layers[stage.start_layer:stage.end_layer]
+                               if role.kv_source_layer is not None)
+                names = set()
+                for source in sources:
+                    long_prefix, index_prefix = transport.cache_prefixes(source)
+                    names.update((long_prefix, index_prefix, index_prefix + "_folded"))
+                self.stage_cache_layer_names[group] = names
         self.engram_root = vllm_config.model_config.model
         config = self.config
         self.engram_weight_root = self.engram_root
@@ -1373,6 +1456,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                         cpu_offload
                         and self.engram_dp_shared_memory
                         and shared_config is None
+                        and (self.sawtooth_plan is None or (
+                            get_ascend_config().enable_engram_local_vmm
+                            and vllm_config.load_config.load_format != "dummy"
+                            and layer_id != 14
+                        ))
                         and storage_dtype == torch.int8
                         and get_current_hardware_profile().supports(HardwareCapability.ENGRAM_LOCAL_HOST_VMM)
                     )
@@ -1435,16 +1523,25 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
             self.decoder_replay_start = self.end_layer
-            self.decoder_replay_layers = make_decoder_replay(self, vllm_config)
+            self.decoder_replay_layers = make_decoder_replay(self, vllm_config) if self.sawtooth_plan is None else None
             self.decoder_replay_layer_name: str | None = None
-            if self.decoder_replay_layers is not None:
-                self.decoder_replay_layer_name = f"{prefix}.decoder_replay" if prefix else "decoder_replay"
-                static_forward_context = vllm_config.compilation_config.static_forward_context
-                if self.decoder_replay_layer_name in static_forward_context:
-                    raise ValueError(f"Duplicate decoder replay layer name: {self.decoder_replay_layer_name}")
-                # Custom ops resolve the mutable per-forward replay state through
-                # ForwardContext, following the same pattern as Ascend DSA ops.
-                static_forward_context[self.decoder_replay_layer_name] = self.decoder_replay_layers
+            self.stage_replays = {}
+            replay_name = f"{prefix}.decoder_replay" if prefix else "decoder_replay"
+            registry = vllm_config.compilation_config.static_forward_context
+            if self.sawtooth_plan is not None:
+                for stage in self.sawtooth_plan.local_stages(get_pp_group().rank_in_group):
+                    replay = make_decoder_replay(self, vllm_config, stage=stage)
+                    if replay is not None:
+                        name = f"{replay_name}.g{stage.group_id}"
+                        if name in registry:
+                            raise ValueError(f"Duplicate decoder replay layer name: {name}")
+                        registry[name] = replay
+                        self.stage_replays[stage.group_id] = (name, replay)
+            elif self.decoder_replay_layers is not None:
+                if replay_name in registry:
+                    raise ValueError(f"Duplicate decoder replay layer name: {replay_name}")
+                self.decoder_replay_layer_name = replay_name
+                registry[replay_name] = self.decoder_replay_layers
 
             self._init_routing_input_ids_cache(vllm_config)
             rollback.pop_all()
@@ -1475,10 +1572,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         max_rows = max_padded_tokens * parallel.data_parallel_size * parallel.prefill_context_parallel_size
         # The decoder replay tail may compact tokens and change cross-DP row
         # counts. Each segment therefore needs its own producer and storage.
-        for start, end in (
-            (self.start_layer, self.decoder_replay_start),
-            (self.decoder_replay_start, self.end_layer),
-        ):
+        if getattr(self, "sawtooth_plan", None) is None:
+            ranges = ((self.start_layer, self.decoder_replay_start), (self.decoder_replay_start, self.end_layer))
+        else:
+            ranges = []
+            for stage in self.sawtooth_plan.local_stages(get_pp_group().rank_in_group):
+                entry = self.stage_replays.get(stage.group_id)
+                split = stage.end_layer if entry is None else entry[1].start_layer
+                ranges.extend(((stage.start_layer, split), (split, stage.end_layer)))
+        for start, end in ranges:
             buffer = None
             for layer in self.layers[start:end]:
                 router = layer.mlp.experts.router
@@ -1623,7 +1725,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             if len(layer_ids) != len(config.engram_layer_ids):
                 # Hash slots remain global; the reader batches only this stage's tables.
                 slots = [config.engram_layer_ids.index(layer_id) for layer_id in layer_ids]
-                gathered = gathered[:, slots]
+                if getattr(self, "sawtooth_plan", None) is not None and len(slots) == 1:
+                    # A Python list creates a device index and a blocking H2D
+                    # copy. Slice the singleton hash axis and retain the dense
+                    # layout expected by local and remote table readers.
+                    gathered = gathered.narrow(1, slots[0], 1).contiguous()
+                else:
+                    gathered = gathered[:, slots]
             cpu_hashes = None
             batch_values = None
             reader = getattr(self, "_engram_remote_reader", None)
@@ -1944,6 +2052,43 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 result.update(engram_pending=events, engram_mask_ready_event=mask_ready, engram_graph_events=True)
         return result
 
+    def get_sawtooth_carry_schema(self, group_id, num_tokens):
+        stage = self.sawtooth_plan.stages[group_id]
+        if stage.is_last:
+            return {}
+        if str(group_id) in self.stage_transports:
+            specs = self.stage_transports[str(group_id)].outgoing_specs
+        else:
+            specs = self.stage_transports[str(group_id + 1)].incoming_specs
+        return {
+            "hidden_states": ((num_tokens, self.hc_mult, self.config.hidden_size), self.sawtooth_dtype),
+            "pre_mix": ((num_tokens, self.hc_mult), torch.float32),
+            "sawtooth_token_ids": ((num_tokens,), torch.int32),
+            # Native V4.1 exports the input to each selected zero-based layer.
+            # A boundary layer produces its auxiliary state in the next group.
+            **{
+                f"{self.AUX_HIDDEN_STATE_KEY}{index}": ((num_tokens, self.config.hidden_size), self.sawtooth_dtype)
+                for index in range(sum(layer < stage.end_layer for layer in self.aux_hidden_state_layers))
+            },
+            **{sp.name: ((num_tokens, *sp.shape), sp.dtype) for sp in specs},
+        }
+
+    def forward_sawtooth_stage(
+        self, stage, input_ids, positions, intermediate_tensors=None, inputs_embeds=None,
+        engram_query_start_loc=None, engram_valid_token_count=None, **kwargs
+    ):
+        if not stage.is_first:
+            input_ids = intermediate_tensors["sawtooth_token_ids"]
+        if engram_query_start_loc is not None and any(
+            stage.start_layer <= i < stage.end_layer for i in self.local_engram_layer_ids
+        ):
+            lookback = kwargs.get("lookback_token_ids")
+            with self.captured_engram_inputs(input_ids, positions, lookback, engram_query_start_loc,
+                                            engram_valid_token_count) as graph_inputs:
+                return self.forward(input_ids, positions, intermediate_tensors, inputs_embeds,
+                                    stage=stage, lookback_token_ids=lookback, **graph_inputs)
+        return self.forward(input_ids, positions, intermediate_tensors, inputs_embeds, stage=stage, **kwargs)
+
     def forward(
         self,
         input_ids,
@@ -1956,23 +2101,35 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         engram_graph_events=False,
         lookback_token_ids=None,
         engram_mask_ready_event=None,
+        *, stage=None,
     ):
         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
-        pp_group = get_pp_group()
+        first = get_pp_group().is_first_rank if stage is None else stage.is_first
+        last = get_pp_group().is_last_rank if stage is None else stage.is_last
+        start_layer = self.start_layer if stage is None else stage.start_layer
+        end_layer = self.end_layer if stage is None else stage.end_layer
         full_num_tokens = positions.shape[0]
-        if pp_group.is_first_rank:
+        if first:
             hidden_states = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
             pre_mix = None
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             pre_mix = intermediate_tensors["pre_mix"]
-        if engram_lookups is None:
+        if stage is not None and not stage.is_first:
+            input_ids = intermediate_tensors["sawtooth_token_ids"]
+        full_input_ids = input_ids
+        if stage is not None and not any(start_layer <= i < end_layer for i in self.local_engram_layer_ids):
+            lookups, token_mask = {}, positions.new_empty((0,), dtype=torch.bool)
+        elif engram_lookups is None:
             lookups, token_mask = self.prepare_engram(input_ids, positions, lookback_token_ids=lookback_token_ids)
         else:
             lookups, token_mask = engram_lookups, engram_mask
-        self.shared_attention_state.reset()
+        state = self.shared_attention_state if stage is None else self.stage_states[stage.group_id]
+        state.reset()
         cache_transport = getattr(self, "pp_cache_transport", None)
+        if stage is not None:
+            cache_transport = self.stage_transports[str(stage.group_id)]
         if cache_transport is not None:
             cache_transport.receive(intermediate_tensors, full_num_tokens)
         # V2 hands fixed-address ExternalEvents over before the forward context
@@ -2003,17 +2160,24 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             if input_ids is not None:
                 input_ids = sp_shard(input_ids)
             token_mask = sp_shard(token_mask)
-        if pp_group.is_first_rank:
+        if first:
             hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
             pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
             pre_mix[:, 0] = 1.0
         last_layer = None
         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
-            if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
-                assert self.decoder_replay_layer_name is not None
+        if stage is None:
+            replay = self.decoder_replay_layers
+            replay_start = self.decoder_replay_start if replay is not None else end_layer
+            replay_name = self.decoder_replay_layer_name if replay is not None else None
+        else:
+            replay_name, replay = self.stage_replays.get(stage.group_id, (None, None))
+            replay_start = replay.start_layer if replay is not None else end_layer
+        for layer in islice(self.layers, start_layer, end_layer):
+            if replay is not None and layer.layer_idx == replay_start:
+                assert replay_name is not None
                 num_late_aux = sum(
-                    self.decoder_replay_start <= layer_idx < self.end_layer
+                    replay_start <= layer_idx < end_layer
                     for layer_idx in self.aux_hidden_state_layers
                 )
                 replay_outputs = torch.ops.vllm.dsv41_decoder_replay_forward(
@@ -2022,11 +2186,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     positions,
                     input_ids,
                     num_late_aux,
-                    self.decoder_replay_layer_name,
+                    replay_name,
                 )
                 hidden_states, pre_mix, *late_aux = replay_outputs
                 aux_hidden_states.extend(late_aux)
-                last_layer = self.layers[self.end_layer - 1]
+                last_layer = self.layers[end_layer - 1]
                 break
             last_layer = layer
             # Checkpoint IDs are zero-based. Capture the residual entering
@@ -2064,7 +2228,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                     self.engram_rotation if self.engram_rotated else None,
                 )
             hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=input_ids)
-        if not pp_group.is_last_rank:
+        if not last:
             if use_sequence_parallel:
                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
                 pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
@@ -2075,6 +2239,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             )
             if cache_transport is not None:
                 cache_transport.send(intermediate, full_num_tokens)
+            if stage is not None:
+                intermediate.tensors["sawtooth_token_ids"] = full_input_ids.to(torch.int32)
             return intermediate
         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
         # MTP needs full HC states
@@ -2093,20 +2259,26 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             return hidden_states, aux_hidden_states
         return hidden_states
 
-    def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids):
+    def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids, *, layer_range=None, compact_graphs=None):
         aux = []
-        for layer_idx in range(self.decoder_replay_start, self.end_layer):
+        if layer_range is None:
+            layer_range = range(self.decoder_replay_start, self.end_layer)
+        for layer_idx in layer_range:
             layer = self.layers[layer_idx]
             if layer.layer_idx in self.aux_hidden_state_layers:
                 residual = hidden_states.mean(dim=1)
                 if self.use_sequence_parallel:
                     residual = sp_all_gather(residual)[: positions.shape[0]]
                 aux.append(residual)
-            hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=input_ids)
+            graph = compact_graphs.get((layer_idx, hidden_states.shape[0])) if compact_graphs else None
+            if graph is not None and graph.supports(hidden_states, pre_mix):
+                hidden_states, pre_mix = graph.run(positions, hidden_states, pre_mix, input_ids)
+            else:
+                hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=input_ids)
         return hidden_states, pre_mix, *aux
 
 
-class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3):
+class AscendDeepseekV41LLMForCausalLM(SawtoothModelMixin, nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3):
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     model_cls = DeepseekV41Model
 
@@ -2164,6 +2336,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         self.requires_uncompiled_fallback = DeviceOperator.get_dsv41_packed_cache_ops() is not None
 
         self.model = self.model_cls(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
+        self.init_sawtooth_stages(vllm_config)
         with ExitStack() as rollback:
             for module in self.model.modules():
                 if getattr(module, "_shared_pool_client", None) is not None:
@@ -2264,6 +2437,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                     intermediate_tensors,
                     inputs_embeds,
                     lookback_token_ids=lookback_token_ids,
+                    stage=None,
                     **graph_inputs,
                 )
         return self.model(
@@ -2277,6 +2451,7 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             engram_graph_events=engram_graph_events,
             lookback_token_ids=lookback_token_ids,
             engram_mask_ready_event=engram_mask_ready_event,
+            stage=None,
         )
 
     @property

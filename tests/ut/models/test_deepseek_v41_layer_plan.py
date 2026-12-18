@@ -78,3 +78,32 @@ def test_shared_state_resets_sparse_attention_metadata():
 
     assert state.topk_indices is topk_indices
     assert state.candidates is candidates
+
+@pytest.mark.parametrize("cuts", [(0, 10, 20, 30, 40), (0, 7, 14, 27, 40), (0, 8, 16, 28, 40)])
+def test_sawtooth_transfers_each_remote_kv_source_once(text_config, cuts):
+    from types import SimpleNamespace
+    from vllm_ascend.models.deepseek_v41.model import sawtooth_cache_boundaries
+
+    topology = build_layer_plan(text_config)
+    ranges = list(zip(cuts, cuts[1:]))
+    stages = [SimpleNamespace(group_id=i, owner_rank=i % 2, start_layer=a, end_layer=b)
+              for i, (a, b) in enumerate(ranges)]
+    edges = sawtooth_cache_boundaries(topology, stages)
+    native_dependencies = topology.pp_boundaries(tuple(ranges))
+    mirrors = [set(), set()]
+    for i, (start, end) in enumerate(ranges):
+        owner = i % 2
+        for layer_id in range(start, end):
+            source = topology.layer(layer_id).kv_source_layer
+            if source is None:
+                continue
+            if source == layer_id:
+                mirrors[owner].add(source)
+            assert source in mirrors[owner], (i, layer_id, source)
+        if i < len(edges):
+            outgoing = set(edges[i].cache_sources)
+            assert outgoing <= mirrors[owner]
+            assert outgoing.isdisjoint(mirrors[1 - owner])
+            mirrors[1 - owner].update(outgoing)
+            assert edges[i].topk == native_dependencies[i].topk
+            assert edges[i].candidates == native_dependencies[i].candidates

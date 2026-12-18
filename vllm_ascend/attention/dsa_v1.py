@@ -807,6 +807,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.kv_cache_spec = kv_cache_spec
         self.metadata_cls = metadata_cls if metadata_cls is not None else AscendDSAMetadata
         self.vllm_config = vllm_config
+        self._fused_rope_gather = get_ascend_config().ascend_host_submit.fused_rope_gather
         self.model_config = vllm_config.model_config
         # Declarative JIT warmup for the fused Q-RMS kernel (upstream-style
         # registry window is held open by the model runner while builders are
@@ -1038,6 +1039,27 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             self.seq_lens = self.common_ratio_to_sas_metadata["seq_lens"]
 
+        shared_sas = kwargs.get("sawtooth_sas_cache", self.common_ratio_to_sas_metadata.get("sawtooth_sas_cache"))
+        seq_lens_cpu = common_attn_metadata.seq_lens_cpu
+        decode_signature = getattr(shared_sas, "decode_signature", None)
+        reuse_decode = decode_signature is not None and self.num_prefills == 0 and self.speculative_config is None
+        self.common_ratio_to_sas_metadata["sawtooth_sas_decode"] = reuse_decode
+        if (
+            shared_sas is not None
+            and seq_lens_cpu is not None
+            and (reuse_decode or (not full_graph_mode and self.num_decodes == 0))
+        ):
+            # CPU lengths are already computed by input preparation. Their values,
+            # not mutable tensor addresses, identify global versus PCP-local work.
+            signature = (
+                tuple(common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].tolist()),
+                tuple(seq_lens_cpu[:num_reqs].tolist()),
+            )
+            if reuse_decode:
+                signature = ("decode", decode_signature, signature)
+            self.common_ratio_to_sas_metadata["sawtooth_sas_scope"] = (shared_sas, signature)
+        else:
+            self.common_ratio_to_sas_metadata.pop("sawtooth_sas_scope", None)
         self.block_table = common_attn_metadata.block_table_tensor[:num_reqs]
         request_builder = (
             type(self).build_req_metadata
@@ -1291,7 +1313,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         assert self.num_actual_tokens is not None
         num_reqs = common.num_reqs
         actual_reqs = num_reqs if num_actual_reqs is None else min(num_actual_reqs, num_reqs)
-        self.block_table[actual_reqs:num_reqs].zero_()
+        if actual_reqs < num_reqs:
+            self.block_table[actual_reqs:num_reqs].zero_()
         self._device_metadata_tasks = ()
         return AscendDSAReqMetadata(
             block_table=self.block_table[:num_reqs],
@@ -1329,6 +1352,15 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             cos, sin = get_cos_and_sin_dsa(
                 input_positions,
                 use_cache=can_use_rope_cache and self.num_prefills == 0 and not is_dspark,
+                use_fused_gather=(
+                    HAS_TRITON
+                    and self._fused_rope_gather
+                    and full_graph_mode
+                    and cache.get("sawtooth_sas_decode", False)
+                    and self.num_prefills == 0
+                    and self.speculative_config is None
+                    and not self._device_metadata_enabled
+                ),
             )
             if (
                 is_dspark
@@ -1747,7 +1779,7 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
             if dspark_swa:
                 query_lens = query_start_loc[1:] - query_start_loc[:-1]
                 sas_seq_lens = torch.minimum(seq_lens, query_lens + self.model_config.hf_config.sliding_window)
-            sas_metadata = metadata_op(
+            sas_kwargs = dict(
                 **metadata_kwargs,
                 num_heads_q=n_local_heads,
                 num_heads_kv=1,
@@ -1771,6 +1803,32 @@ class AscendDSAAttentionMetadataBuilder(AscendDSAMetadataBuilder):
                 has_ori_kv=True,
                 has_cmp_kv=self.compressor_ratio > 1,
             )
+            scope = metadata_cache.get("sawtooth_sas_scope")
+            # A3 Decode uses empty KV offsets and seqused_kv instead. Nonempty
+            # dynamic offsets (including A5) are deliberately not shared.
+            decode_offsets = (
+                metadata_cache.get("sawtooth_sas_decode", False)
+                and cu_seqlens_ori_kv is not None
+                and cu_seqlens_ori_kv.numel() == 0
+                and cu_seqlens_cmp_kv is not None
+                and cu_seqlens_cmp_kv.numel() == 0
+            )
+            if (
+                scope is not None
+                and not dspark_swa
+                and self.seqused_q.numel() == 0
+                and (decode_offsets or (cu_seqlens_ori_kv is query_start_loc and cu_seqlens_cmp_kv is None))
+                and not isinstance(max_seqlen_q, torch.Tensor)
+                and not isinstance(max_seqlen_kv, torch.Tensor)
+            ):
+                cache, signature = scope
+                options = tuple(
+                    (name, (str(value.dtype), tuple(value.shape)) if isinstance(value, torch.Tensor) else value)
+                    for name, value in sorted(sas_kwargs.items())
+                )
+                sas_metadata = cache.get_or_build((signature, options), lambda: metadata_op(**sas_kwargs))
+            else:
+                sas_metadata = metadata_op(**sas_kwargs)
             metadata_cache[key] = sas_metadata
 
         output = self.sas_metadata_buffer

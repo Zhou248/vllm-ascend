@@ -89,6 +89,7 @@ class _ReplicatedCacheMetadataBuilder(AscendDSAV41MetadataBuilder):
 
     def _build_global_metadata(self, common_prefix_len, common, fast_build, kwargs):
         global_kwargs = dict(kwargs)
+        global_kwargs.pop("sawtooth_sas_cache", None)  # Only local Q tiling is reused.
         shared = kwargs.get("common_v41_metadata")
         if shared is not None:
             global_kwargs["common_v41_metadata"] = shared.setdefault("cp_global", {})
@@ -430,34 +431,9 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             hidden_restore_idx=hidden_restore_idx,
         )
 
-    def _build_local_common_attn_metadata(
-        self,
-        pcp_context,
-        common_attn_metadata: AscendCommonAttentionMetadata,
-        cache_group_idx: int,
-        has_prefill: bool,
-    ) -> AscendCommonAttentionMetadata:
-        num_local_padded_tokens = common_attn_metadata.num_input_tokens
-        # Sharded decode owns different requests per rank, so it uses the same
-        # rank-local slot slice as prefill. Replicated decode writes every rank.
-        if has_prefill or self._is_decode_sharded:
-            gathered_slot_mapping = common_attn_metadata.slot_mapping
-            if pcp_context.global_batch.is_dummy:
-                gathered_slot_mapping.fill_(-1)
-            local_slot_mapping = gathered_slot_mapping.view(
-                self._pcp_world_size,
-                num_local_padded_tokens,
-            )[self._pcp_rank]
-        else:
-            # Decode tokens are replicated, so every rank must write its own
-            # SWA cache. The gathered mapping masks these writes off rank 0.
-            local_slot_mapping = pcp_context.global_slot_mappings[cache_group_idx]
-            if pcp_context.global_batch.is_dummy:
-                local_slot_mapping.fill_(-1)
-            assert local_slot_mapping.shape[0] == num_local_padded_tokens
-        return common_attn_metadata.replace(
-            slot_mapping=local_slot_mapping,
-        )
+    _build_local_common_attn_metadata = (
+        AscendDSAPCPMetadataBuilder._build_local_common_attn_metadata
+    )
 
     def build(
         self,

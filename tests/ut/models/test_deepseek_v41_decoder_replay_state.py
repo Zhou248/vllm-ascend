@@ -487,6 +487,18 @@ def test_capture_and_profile_do_not_prepare_replay(state, monkeypatch, capture, 
     state._gather.assert_not_called()
 
 
+def test_pre_kv_profile_defers_replay_builders(state, monkeypatch):
+    state.slots = None
+    state._initialize = Mock()
+    args = inputs()
+    monkeypatch.setattr(replay_mod, "get_mrv2_in_profile_run", lambda: True)
+    state.prepare(args, CUDAGraphMode.NONE)
+    state._initialize.assert_not_called()
+    monkeypatch.setattr(replay_mod, "get_mrv2_in_profile_run", lambda: False)
+    state.prepare(args, CUDAGraphMode.NONE, for_capture=True)
+    state._initialize.assert_called_once_with(args)
+
+
 def test_idle_dp_rank_participates_when_peer_trims(state, monkeypatch):
     state.config.parallel_config.data_parallel_size = 2
     monkeypatch.setattr(replay_mod, "should_skip_allreduce_across_dp_group", lambda config: False)
@@ -619,6 +631,7 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
         attn_metadata={"original": object()},
         slot_mapping={"original": torch.arange(4)},
         is_padding=original_padding[:2] if sequence_parallel else original_padding,
+        all_moe_layers=["group-local-expert"],
         moe_layer_index=21,
     )
     state.num_tokens = 4
@@ -655,6 +668,7 @@ def test_replay_context_preserves_moe_cursor_and_restores_mc2(state, monkeypatch
                 [True, True, False, False, False, False] if compact else [True, False, True, False, False, False]
             )
             assert inner.moe_layer_index == 21
+            assert inner.all_moe_layers is outer.all_moe_layers
             inner.moe_layer_index += 19
             if fail:
                 raise RuntimeError("decoder failure")

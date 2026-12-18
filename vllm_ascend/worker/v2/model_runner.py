@@ -40,6 +40,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.sawtooth_prepare import get_cpu_input_plan
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -151,6 +152,8 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
+from vllm_ascend.ops.triton.fused_prepare_inputs import try_fused_prepare_inputs
+from vllm_ascend.worker.v2.sawtooth_prepare import copy_packed_inputs, copy_packed_spec_inputs
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
@@ -418,6 +421,12 @@ class NPUModelRunner(GPUModelRunner):
 
         expert_offload.initialize(self)
 
+        from vllm.distributed.sawtooth import is_sawtooth_enabled
+
+        if is_sawtooth_enabled(self.vllm_config):
+            from vllm_ascend.worker.v2.sawtooth_runtime import create_profile_runtime
+
+            self.sawtooth_profile_runtime = create_profile_runtime(self)
         # In cudagraph modes the dumper must be started before graph capture so
         # that aclgraph capture/replay is instrumented (v1 parity: v1 starts
         # the dumper at the end of load_model).
@@ -427,6 +436,14 @@ class NPUModelRunner(GPUModelRunner):
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
+        runtime = getattr(self, "sawtooth_runtime", None)
+        if runtime is not None and not getattr(self, "_sawtooth_active", False):
+            with runtime.activate(runtime.plan.virtual_size - 1):
+                self._sawtooth_active = True
+                try:
+                    return self.sample_tokens(grammar_output)
+                finally:
+                    self._sawtooth_active = False
         if (
             lmhead_tp_enable()
             and self.prompt_logprobs_worker is not None
@@ -833,6 +850,24 @@ class NPUModelRunner(GPUModelRunner):
     ):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
+        from vllm.distributed.sawtooth import is_sawtooth_enabled
+
+        if is_sawtooth_enabled(self.vllm_config) and not getattr(self, "_sawtooth_active", False):
+            from vllm_ascend.worker.v2.sawtooth_execution import execute_dummy, execute_empty
+
+            if dummy_run:
+                return execute_dummy(
+                    self,
+                    scheduler_output,
+                    dummy_run=True,
+                    skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                    is_profile=is_profile,
+                    context_len=context_len,
+                    valid_dummy_state_slots=valid_dummy_state_slots,
+                )
+            if scheduler_output.total_num_scheduled_tokens == 0:
+                return execute_empty(self, scheduler_output)
+            raise RuntimeError("Sawtooth model work requires an explicit virtual round")
 
         # Preemption stores must complete before the parent updates states and
         # reuses or zeroes the preempted requests' physical KV cache blocks.
@@ -904,6 +939,11 @@ class NPUModelRunner(GPUModelRunner):
                 self._finalize_dump_data()
 
         return output
+
+    def execute_sawtooth_round(self, scheduler_output, intermediate_tensors):
+        from vllm_ascend.worker.v2.sawtooth_execution import execute_round
+
+        return execute_round(self, scheduler_output, intermediate_tensors)
 
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""
@@ -1036,7 +1076,13 @@ class NPUModelRunner(GPUModelRunner):
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_copy_to_gpu(idx_mapping_np, device=self.device)
+        packed_inputs = (
+            getattr(self, "_sawtooth_active", False)
+            and self.ascend_config.ascend_host_submit.packed_inputs
+            and (self.speculative_config is None or self.speculative_config.method == "dspark")
+            and self.adaptive_verification is None
+        )
+        idx_mapping = None if packed_inputs else async_copy_to_gpu(idx_mapping_np, device=self.device)
         num_reqs = len(req_ids)
 
         num_valid_tokens = num_scheduled_tokens_np
@@ -1065,9 +1111,9 @@ class NPUModelRunner(GPUModelRunner):
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
             cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
+            cu_num_logits = None if packed_inputs else torch.arange(num_reqs + 1, device=self.device, dtype=torch.int32)
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
+            expanded_local_pos = None if packed_inputs else torch.zeros(num_reqs, dtype=torch.int32, device=self.device)
         else:
             num_draft_tokens_per_req = np.fromiter(
                 (len(draft_tokens.get(req_id, ())) for req_id in req_ids),
@@ -1081,7 +1127,7 @@ class NPUModelRunner(GPUModelRunner):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_copy_to_gpu(cu_num_logits_np, device=self.device)
+            cu_num_logits = None if packed_inputs else async_copy_to_gpu(cu_num_logits_np, device=self.device)
 
         adaptive_verification_manager = self.adaptive_verification
         adaptive_verification_active = (
@@ -1100,7 +1146,11 @@ class NPUModelRunner(GPUModelRunner):
         num_reqs_padded = max(num_reqs, graph_num_reqs or 0)
         query_start_loc_np = np.empty(self.max_num_reqs + 2, dtype=np.int32)
         query_start_loc_np[0] = 0
-        np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
+        cpu_plan = get_cpu_input_plan(scheduler_output, self.decode_query_len)
+        if cpu_plan is not None and tuple(req_ids) == tuple(cpu_plan[0]) and not adaptive_verification_active:
+            query_start_loc_np[: num_reqs + 1] = cpu_plan[2]
+        else:
+            np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
         # Pad for full CUDA graph mode.
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
@@ -1118,7 +1168,17 @@ class NPUModelRunner(GPUModelRunner):
             )
 
         query_start_loc = self.input_buffers.query_start_loc
-        async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+        if packed_inputs and draft_tokens:
+            idx_mapping, cu_num_logits, expanded_idx_mapping, expanded_local_pos = copy_packed_spec_inputs(
+                idx_mapping_np, query_start_loc_np, cu_num_logits_np, query_start_loc, self.device
+            )
+        elif packed_inputs:
+            idx_mapping, cu_num_logits, expanded_local_pos = copy_packed_inputs(
+                idx_mapping_np, query_start_loc_np, query_start_loc, self.device
+            )
+            expanded_idx_mapping = idx_mapping
+        else:
+            async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
@@ -1162,7 +1222,7 @@ class NPUModelRunner(GPUModelRunner):
             query_start_loc = self.input_buffers.query_start_loc
             async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
-        if draft_tokens:
+        if draft_tokens and not packed_inputs:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                 idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
             )
@@ -1171,29 +1231,48 @@ class NPUModelRunner(GPUModelRunner):
         query_start_loc = query_start_loc[: num_reqs_padded + 1]
         self.eplb.set_batch_phase(batch_req_state.has_prefill)
 
-        # Graph dispatch may classify a PD prompt-tail step as decode, but
-        # its input still comes from all_token_ids rather than sampled tokens.
-        # Keep input preparation tied to the actual prefill progress so the
-        # prompt tail and MTP lookahead are populated even on a decode graph.
-        if np.any(batch_req_state.num_computed_prefill_tokens_np < batch_req_state.prefill_len_np):
-            prepare_prefill_inputs(
-                self.input_buffers.input_ids,
-                self.req_states.next_prefill_tokens,
+        fused_logits = None
+        has_prefill_inputs = bool(np.any(
+            batch_req_state.num_computed_prefill_tokens_np < batch_req_state.prefill_len_np
+        ))
+        if (
+            getattr(self, "_sawtooth_active", False)
+            and self.ascend_config.ascend_host_submit.fused_input_prepare
+            # A program per request serializes long prefill chunks. Preserve
+            # native token-parallel preparation for prefill and PD mixtures.
+            and not has_prefill_inputs
+            and self.adaptive_verification is None
+            and (self.speculative_config is None or self.speculative_config.method == "dspark")
+        ):
+            fused_logits = try_fused_prepare_inputs(
+                self.input_buffers, self.req_states, idx_mapping, query_start_loc,
+                cu_num_logits, total_num_logits, num_tokens, num_tokens_after_padding,
+                has_prefill_inputs, self.model_state.num_new_sampled_tokens_per_step,
+            )
+        if fused_logits is None:
+            # Graph dispatch may classify a PD prompt-tail step as decode, but
+            # its input still comes from all_token_ids rather than sampled tokens.
+            # Keep input preparation tied to the actual prefill progress so the
+            # prompt tail and MTP lookahead are populated even on a decode graph.
+            if np.any(batch_req_state.num_computed_prefill_tokens_np < batch_req_state.prefill_len_np):
+                prepare_prefill_inputs(
+                    self.input_buffers.input_ids,
+                    self.req_states.next_prefill_tokens,
+                    idx_mapping,
+                    query_start_loc,
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.prefill_len.gpu,
+                    self.req_states.num_computed_tokens.gpu,
+                )
+
+            # Prepare positions and seq_lens.
+            prepare_pos_seq_lens(
                 idx_mapping,
                 query_start_loc,
-                self.req_states.all_token_ids.gpu,
-                self.req_states.prefill_len.gpu,
                 self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
             )
-
-        # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
-        )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
@@ -1207,18 +1286,20 @@ class NPUModelRunner(GPUModelRunner):
 
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+        logits_indices = fused_logits
+        if logits_indices is None:
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
 
         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
@@ -1236,7 +1317,7 @@ class NPUModelRunner(GPUModelRunner):
             # prompt_lens is only used in R-SWA case.
             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
 
-        if num_tokens_after_padding > num_tokens:
+        if fused_logits is None and num_tokens_after_padding > num_tokens:
             self.input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
             self.input_buffers.positions[num_tokens:num_tokens_after_padding].zero_()
         input_batch = AscendInputBatch(
@@ -1268,7 +1349,11 @@ class NPUModelRunner(GPUModelRunner):
             max_seq_len_np=batch_req_state.max_seq_len_np,
             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
             positions=self.input_buffers.positions[:num_tokens_after_padding],
-            is_padding=self.prepare_padding_mask(num_tokens, num_tokens_after_padding),
+            is_padding=(
+                self.input_buffers.is_padding[:num_tokens_after_padding]
+                if fused_logits is not None
+                else self.prepare_padding_mask(num_tokens, num_tokens_after_padding)
+            ),
             logits_indices=logits_indices,
             cu_num_logits=cu_num_logits,
             cu_num_logits_np=cu_num_logits_np,
@@ -1637,6 +1722,18 @@ class NPUModelRunner(GPUModelRunner):
         req_ids: list[str],
     ):
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        steps = getattr(scheduler_output, "sawtooth_request_steps", None)
+        if steps is not None:
+            # A virtual round owns immutable positions. A physical-runner D2H
+            # snapshot may belong to another in-flight prompt chunk.
+            if self.ascend_config.ascend_host_submit.batch_seq_lens:
+                from vllm_ascend.worker.v2.sawtooth_prepare import copy_sawtooth_seq_lens
+
+                copy_sawtooth_seq_lens(self.input_buffers.seq_lens_np, req_ids, steps)
+            else:
+                for i, req_id in enumerate(req_ids):
+                    self.input_buffers.seq_lens_cpu[i] = steps[req_id].token_end
+            return
 
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
@@ -1809,6 +1906,20 @@ def graph_manager_wrapper(model_runner):
         decode_query_lens: Mapping[int, int] | None = None,
     ):
         assert decode_query_lens is not None
+        from vllm.distributed.sawtooth import is_sawtooth_enabled
+
+        if is_sawtooth_enabled(vllm_config):
+            from vllm_ascend.worker.v2.sawtooth_runtime import SawtoothRunnerRuntime
+
+            runtime = SawtoothRunnerRuntime(
+                model_runner,
+                cudagraph_mode,
+                decode_query_lens,
+                lora_capture_cases=lora_capture_cases,
+                varlen_decode=varlen_decode,
+            )
+            model_runner.sawtooth_runtime = runtime
+            return runtime
         return ModelAclGraphManager(
             vllm_config,
             device,

@@ -51,9 +51,11 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.sawtooth import is_sawtooth_enabled
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
@@ -66,7 +68,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
 )
-from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
+from vllm.v1.sawtooth import SawtoothRoundSubmitted
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
@@ -271,6 +274,7 @@ class NPUWorker(GPUWorker):
 
         self._static_kernel_runtime_initialized = False
         self._kvpp_cache_allocation_plan: KVPPPhysicalCachePlan | None = None
+        self._sawtooth_transport = None
 
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
@@ -490,6 +494,8 @@ class NPUWorker(GPUWorker):
                 close_engram()
             except Exception as exc:
                 engram_error = exc
+        if transport := getattr(self, "_sawtooth_transport", None):
+            transport.close()
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
@@ -694,6 +700,11 @@ class NPUWorker(GPUWorker):
         init_workspace_manager(self.device, num_ubatches)
         self.model_runner = self._make_model_runner()
 
+        if is_sawtooth_enabled(self.vllm_config):
+            from vllm_ascend.worker.v2.sawtooth_transport import SawtoothTransport
+
+            self._sawtooth_transport = SawtoothTransport(self.vllm_config, self.device)
+
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.
             report_usage_stats(self.vllm_config)
@@ -832,6 +843,15 @@ class NPUWorker(GPUWorker):
             # Reuse Core's measured total, including owners retained from an
             # earlier profile. Preserve this authority for startup suggestions.
             self._hisparse_profiled_non_kv_memory = profile_result.non_kv_cache_memory
+        if is_sawtooth_enabled(self.vllm_config):
+            from vllm_ascend.worker.v2.sawtooth_memory import sawtooth_memory_budget
+
+            # Stage inputs and transport buffers predate before_profile but
+            # postdate model_memory_usage. Device consumption includes them;
+            # add only transient headroom, never their reserved bytes again.
+            budget = sawtooth_memory_budget(profile_result, profile_torch_peak)
+            profile_result.non_kv_cache_memory = budget.non_kv
+            self.sawtooth_profile_non_kv_memory = budget.non_kv
 
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
         self.peak_activation_memory = profile_result.torch_peak_increase
@@ -972,14 +992,31 @@ class NPUWorker(GPUWorker):
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
-    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | SawtoothRoundSubmitted | None:
         self.log_memory_stats()
         # enable msMonitor to monitor the performance of vllm-ascend
         if get_ascend_config().msmonitor_use_daemon:
             dp.step()
 
-        if self._pp_send_work:  # type: ignore[has-type]
-            for handle in self._pp_send_work:  # type: ignore[has-type]
+        if getattr(scheduler_output, "sawtooth_execution", None) is not None:
+            if self._sawtooth_transport is None:
+                raise RuntimeError("Sawtooth command received without an initialized transport")
+            if self.profiler is not None:
+                self.profiler.step()
+            # The ordinary PP path's previous-send fence can deadlock against
+            # a wrap receive which has not yet been posted. Bypass it entirely.
+            annotation = nullcontext()
+            if self.profiler is not None and self.profiler.is_running:
+                execution = scheduler_output.sawtooth_execution
+                group = execution.round_id * get_pp_group().world_size + get_pp_group().rank_in_group
+                annotation = torch.profiler.record_function(
+                    f"sawtooth/batch_{execution.batch_id}/group_{group}/command_{execution.command_seq}"
+                )
+            with annotation:
+                return self._sawtooth_transport.execute_round(scheduler_output, self.model_runner)
+
+        if self._pp_send_work:
+            for handle in self._pp_send_work:
                 handle.wait()
             self._pp_send_work = []  # type: ignore[var-annotated]
 
@@ -1016,10 +1053,13 @@ class NPUWorker(GPUWorker):
             all_gather_group = None
         else:
             all_gather_group = get_tp_group()
-        self._pp_send_work = get_pp_group().isend_tensor_dict(
+        # Match GPUWorker: metadata is retained and reaped lazily by the
+        # GroupCoordinator; only tensor sends are waited at the next step.
+        handles = get_pp_group().isend_tensor_dict(
             output.tensors,
             all_gather_group=all_gather_group,
         )
+        self._pp_send_work = handles[1:]
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.
@@ -1028,7 +1068,16 @@ class NPUWorker(GPUWorker):
     @torch.inference_mode()
     @fault_barrier_wrapper
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        output = self.model_runner.sample_tokens(grammar_output)
+        annotation = nullcontext()
+        if self._sawtooth_transport is not None and self.profiler is not None and self.profiler.is_running:
+            batch_id = self.model_runner.pp_handler.batch_id
+            annotation = torch.profiler.record_function(f"sawtooth/sample/batch_{batch_id}")
+        with annotation:
+            output = self.model_runner.sample_tokens(grammar_output)
+            if self._sawtooth_transport is not None:
+                from vllm_ascend.worker.v2.sawtooth_execution import complete_sample
+
+                complete_sample(self.model_runner)
         # Only the async (MRV2) path returns an AsyncOutput; re-class it so
         # get_output is guarded by the fault barrier.
         if self.parallel_config.enable_fault_tolerance and isinstance(output, AsyncOutput):
@@ -1070,6 +1119,10 @@ class NPUWorker(GPUWorker):
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
+        if self._sawtooth_transport is not None:
+            self._sawtooth_transport.initialize_buffers(
+                self.model_runner.model, getattr(self.model_runner, "pcp_manager", None)
+            )
 
         if self.worker_sentinel is not None:
             self.worker_sentinel.init_num_local_experts()
@@ -1137,6 +1190,12 @@ class NPUWorker(GPUWorker):
                 profiled_non_kv = getattr(self, "_hisparse_profiled_non_kv_memory", None)
                 if profiled_non_kv is not None:
                     non_kv_memory = profiled_non_kv + npugraph_memory_bytes
+            if is_sawtooth_enabled(self.vllm_config):
+                from vllm_ascend.worker.v2.sawtooth_memory import sawtooth_warmup_non_kv
+
+                # Reuse the measured base, including persistent stage/transport
+                # resources. Graph memory was allocated after that profile.
+                non_kv_memory = sawtooth_warmup_non_kv(self.sawtooth_profile_non_kv_memory, npugraph_memory_bytes)
             self.npugraph_memory_bytes = npugraph_memory_bytes
             suggested_to_requested = int(self.requested_memory) - non_kv_memory - redundancy_buffer
             suggested_to_gpu_limit = int(self.init_snapshot.free_memory) - non_kv_memory - redundancy_buffer
@@ -1183,6 +1242,10 @@ class NPUWorker(GPUWorker):
                 )
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
+
+        # Match GPUWorker after warmup and capture. Cyclic collection stays
+        # enabled for transient request objects allocated during serving.
+        freeze_gc_heap()
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

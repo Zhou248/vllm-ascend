@@ -13,6 +13,7 @@ from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_pcp_group, get_tp_group, tensor_model_parallel_all_gather
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -43,6 +44,7 @@ class DecoderReplayInputs:
     encoder_replay_start: torch.Tensor
     pcp_context: "AscendPCPAttentionContext | None" = None
     metadata_producer_stream: torch.npu.Stream | None = None
+    sas_cache: Any = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,32 @@ class _DecoderReplayPlan:
     requires_compaction: bool
     # Whether PCP replay is active, not merely whether a PCP context exists.
     uses_pcp_replay: bool
+
+
+def _compact_pcp_restore_indices(segments_by_rank, query_offsets, compact_offsets, rank_width):
+    """Map global tail rows into the padded rank-major layout produced by PCP."""
+    restore = np.empty(int(compact_offsets[-1]), dtype=np.int64)
+    total = 0
+    for rank, segments in enumerate(segments_by_rank):
+        cursor = 0
+        for segment in segments:
+            req = segment.global_batch_req_idx
+            kept = int(compact_offsets[req + 1] - compact_offsets[req])
+            tail = int(query_offsets[req + 1]) - kept
+            start = max(tail, segment.global_batch_slice.start)
+            count = segment.global_batch_slice.stop - start
+            if count <= 0:
+                continue
+            dst = int(compact_offsets[req]) + start - tail
+            src = rank * rank_width + cursor
+            restore[dst : dst + count] = np.arange(src, src + count, dtype=np.int64)
+            cursor += count
+        if cursor > rank_width:
+            raise ValueError("Compacted PCP rows exceed the rank's padded width")
+        total += cursor
+    if total != restore.size:
+        raise ValueError("PCP partition does not cover the compact rows")
+    return restore
 
 
 class DecoderReplayState:
@@ -155,15 +183,24 @@ class DecoderReplayState:
                 for req, kept in enumerate(global_kept_lens)
             ]
         )
-        global_rows = torch.as_tensor(source_rows, device=self.rows.device)
-        local_rows = context.local_token_indices.index_select(0, self.rows[: self.num_actual_tokens])
-        padded_rows = torch.full(
-            (self.num_tokens,), global_batch.num_tokens, dtype=torch.int64, device=self.rows.device
-        )
-        padded_rows[: self.num_actual_tokens].copy_(local_rows)
-        gathered_rows = get_pcp_group().all_gather(padded_rows.contiguous(), dim=0)
-        order = torch.argsort(gathered_rows)
-        restore_idx = order[torch.searchsorted(gathered_rows[order], global_rows)]
+        # Stage on the current stream so mixed-batch restore does not drain earlier work.
+        global_rows = async_tensor_h2d(source_rows, device=self.rows.device)
+        query_offsets = async_tensor_h2d(global_offsets, device=self.rows.device)
+        segments = getattr(context, "replay_segments", None)
+        if segments is not None:
+            restore = _compact_pcp_restore_indices(
+                segments, global_batch.query_start_loc_np, global_offsets, self.num_tokens
+            )
+            restore_idx = async_tensor_h2d(restore, device=self.rows.device)
+        else:
+            local_rows = context.local_token_indices.index_select(0, self.rows[: self.num_actual_tokens])
+            padded_rows = torch.full(
+                (self.num_tokens,), global_batch.num_tokens, dtype=torch.int64, device=self.rows.device
+            )
+            padded_rows[: self.num_actual_tokens].copy_(local_rows)
+            gathered_rows = get_pcp_group().all_gather(padded_rows.contiguous(), dim=0)
+            order = torch.argsort(gathered_rows)
+            restore_idx = order[torch.searchsorted(gathered_rows[order], global_rows)]
         # replace keeps the runtime subclass, while mypy needs the base dataclass
         # to resolve its inherited fields.
         compact_batch = cast(
@@ -175,7 +212,7 @@ class DecoderReplayState:
                 num_scheduled_tokens=global_kept_lens,
                 num_computed_tokens_np=global_batch.seq_lens_np[:num_reqs] - global_kept_lens,
                 query_start_loc_np=global_offsets,
-                query_start_loc=torch.as_tensor(global_offsets, device=self.rows.device),
+                query_start_loc=query_offsets,
                 input_ids=global_batch.input_ids.index_select(0, global_rows),
                 positions=global_batch.positions.index_select(0, global_rows),
                 max_query_len=int(global_kept_lens.max(initial=0)),
@@ -189,6 +226,7 @@ class DecoderReplayState:
             global_slot_mappings=context.global_slot_mappings.index_select(1, global_rows),
             # One index per retained global row restores the gathered keys.
             hidden_restore_idx=restore_idx,
+            replay_segments=None,
             padded_gather_idx=None,
             gathered_kv_write_mask=None,
         )
@@ -255,6 +293,10 @@ class DecoderReplayState:
 
         # Initialize before early exits: capture and profile may also need warmup.
         if self.slots is None:
+            # Before the sawtooth KV cache is allocated the profile runner
+            # has no attention groups. Initialize from the real builders later.
+            if not inputs.attn_groups and get_mrv2_in_profile_run():
+                return
             self._initialize(inputs)
         if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
             return
@@ -436,6 +478,24 @@ class DecoderReplayState:
         seq_lens_cpu = torch.from_numpy(batch.seq_lens_np[:num_reqs])
         is_prefilling = torch.from_numpy(batch.is_prefilling_np[:num_reqs])
         max_query_len = max(int(np.diff(offsets).max(initial=0)), batch.max_query_len or 0)
+        cache = inputs.sas_cache
+        compact_cache = None
+        if (
+            cache is not None and cache.enable_prefill
+            and num_reqs > 0 and bool(batch.is_prefilling_np[:num_reqs].all())
+            and not batch.is_dummy
+        ):
+            # No device reads and no pointer-based identity: the parent cache
+            # owns exact per-request input versions. Tail and first-SWA floors
+            # are separately namespaced even if all shapes happen to agree.
+            compact_cache = cache.compact_view((
+                "ced-tail", self.layers.window,
+                tuple(batch.req_ids[:num_reqs]),
+                tuple(int(x) for x in offsets),
+                tuple(int(x) for x in batch.seq_lens_np[:num_reqs]),
+                self.num_actual_tokens, self.num_tokens,
+                bool(self.replay_pcp_context is not None),
+            ))
         for group_id, layer_names, builder in self.builders:
             common = AscendCommonAttentionMetadata(
                 query_start_loc=self.offsets[: num_reqs + 1],
@@ -464,6 +524,7 @@ class DecoderReplayState:
                 common_v41_metadata=group_shared.setdefault(group_id, {}),
                 rope_views=rope,
                 smla_plan_ratios=self.layers.smla_plan_ratios,
+                sawtooth_sas_cache=compact_cache,
             )
             build_tasks = builder.take_device_metadata_tasks()
             if tasks is None:
@@ -489,6 +550,10 @@ class DecoderReplayState:
                         common_v41_metadata={},
                         rope_views=rope,
                         smla_plan_ratios=self.layers.first_swa_plan_ratios,
+                        sawtooth_sas_cache=(
+                            cache.compact_view(("ced-first-swa", compact_cache.replay_signature))
+                            if compact_cache is not None else None
+                        ),
                     )
                     build_tasks = first_builder.take_device_metadata_tasks()
                     if tasks is None:
@@ -537,6 +602,7 @@ class DecoderReplayState:
             ):
                 context = get_forward_context()
                 # The replay tail continues the outer forward's MoE dispatch order.
+                context.all_moe_layers = outer.all_moe_layers
                 context.moe_layer_index = outer.moe_layer_index
                 replay_mask = context.additional_kwargs.get("mc2_mask")
                 if replay_mask is not None:

@@ -214,3 +214,65 @@ def test_pcp_dp_replay_collectives(tmp_path):
         args=((tmp_path / "rendezvous").as_uri(),),
         nprocs=DP_SIZE * PCP_SIZE,
     )
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_final_stage_cpu_restore_matches_collective(world, monkeypatch):
+    from dataclasses import replace
+
+    from vllm_ascend.models.deepseek_v41 import decoder_replay_state as mod
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
+
+    manager = AscendPCPManager.__new__(AscendPCPManager)
+    manager.device = torch.device("cpu")
+    manager.dcp_world_size = 1
+    manager.pcp_world_size = world
+    manager.shard_decode_requests = False
+    manager.retain_prefill_replay_segments = True
+    state = mod.DecoderReplayState.__new__(mod.DecoderReplayState)
+    rng = np.random.default_rng(42)
+    for lens in ([1, 3], [129, 128, 7], *rng.integers(1, 200, size=(12, 4))):
+        lens = np.asarray(lens, dtype=np.int32)
+        offsets = np.r_[np.int32(0), lens.cumsum(dtype=np.int32)]
+        total = int(offsets[-1])
+        prefills = np.ones(lens.size, dtype=bool)
+        kept = np.minimum(lens, 32)
+        kept[0] = lens[0]  # A request requiring full prompt scores.
+        _, counts = manager._build_batch_layout(lens, lens * 0, prefills, offsets)
+        segments = manager._replay_segments
+        assert segments is not None
+        tokens = torch.arange(total)
+        batch = ReplayBatch(lens.size, total, total, lens, lens * 0, offsets, torch.tensor(offsets),
+                            tokens, tokens + 1024, lens + 1024, prefills, np.arange(lens.size), int(max(lens)))
+        source = torch.cat([tokens[end - n:end] for end, n in zip(offsets[1:], kept)])
+        masks = manager._gathered_kv_write_mask.reshape(world, max(counts))
+        owners = manager._padded_gather_idx.reshape_as(masks)
+        # Independently emulate gathering retained local rows (including empty ranks).
+        local_rows = [row[mask & torch.isin(row, source)] for mask, row in zip(masks, owners)]
+        width = max(map(len, local_rows)) + 1
+        all_rows = torch.cat([torch.nn.functional.pad(row, (0, width - len(row)), value=total) for row in local_rows])
+        state.rows = torch.arange(len(local_rows[0]))
+        state.num_actual_tokens = state.rows.numel()
+        state.num_tokens = width
+        ctx = AscendPCPAttentionContext(
+            global_batch=batch, global_block_tables=(), global_slot_mappings=tokens.view(1, -1),
+            hidden_restore_idx=manager._hidden_restore_idx, local_token_indices=local_rows[0],
+        )
+        inputs = mod.DecoderReplayInputs(None, (), torch.empty(0), [], torch.empty(0), ctx)
+        def gather(row, dim=0):
+            assert torch.equal(row, all_rows[:width])
+            return all_rows
+        monkeypatch.setattr(mod, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+        reference = state._build_replay_pcp_context(inputs, kept)
+        def unexpected_collective():
+            pytest.fail("host restore submitted a PCP collective")
+        monkeypatch.setattr(mod, "get_pcp_group", unexpected_collective)
+        fast = state._build_replay_pcp_context(replace(inputs, pcp_context=replace(ctx, replay_segments=segments)), kept)
+        for name in ("hidden_restore_idx", "global_slot_mappings"):
+            torch.testing.assert_close(getattr(fast, name), getattr(reference, name))
+        for name in ("positions", "input_ids", "query_start_loc"):
+            torch.testing.assert_close(getattr(fast.global_batch, name), getattr(reference.global_batch, name))
+        assert torch.equal(all_rows[fast.hidden_restore_idx], source)
+        assert fast.replay_segments is None
+    prefills[0] = False
+    manager._build_batch_layout(lens, lens * 0, prefills, offsets)
+    assert manager._replay_segments is None

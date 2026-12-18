@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from functools import wraps
 from typing import Any, cast
 
@@ -157,6 +158,37 @@ class GroupCoordinatorPatch(GroupCoordinator):
             except Exception:
                 logger.exception("Failed to clean up partially initialized GroupCoordinatorPatch")
             raise
+
+    def make_sibling_device_group(self, group_desc: str | None = None):
+        if self.backend != "hccl" or group_desc != "pp_broadcast":
+            return super().make_sibling_device_group(group_desc)
+
+        from vllm.distributed.utils import get_distributed_timeout_or_none
+
+        # Inherit AI_CPU for the independent
+        # sampled-token group as well as the PP and PCP communicators.
+        device_timeout = get_distributed_timeout_or_none()
+        sibling = None
+        for ranks in self.group_ranks:
+            options = create_hccl_pg_options(group_desc)
+            if os.environ.get("HCCL_OP_EXPANSION_MODE") != "AI_CPU":
+                # Preserve the HOST fallback for AIV and unspecified policies.
+                options.hccl_config = dict(options.hccl_config, hccl_op_expansion_mode=1)
+            elif "hccl_op_expansion_mode" in options.hccl_config:
+                raise RuntimeError("unexpected per-group expansion mode for pp_broadcast")
+            # Do not use the reuse registry: this communicator must remain
+            # independent of the PP hidden-state send/recv communicator.
+            pg = torch.distributed.new_group(
+                ranks,
+                backend=self.torch_distributed_backend,
+                pg_options=options,
+                group_desc=group_desc,
+                timeout=device_timeout,
+            )
+            if self.rank in ranks:
+                sibling = pg
+        assert sibling is not None
+        return sibling
 
     def _init_device_groups(self, create_cpu_group: bool) -> None:
         reuse_domain = _resolve_reuse_domain(self.group_name)
