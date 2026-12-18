@@ -15,6 +15,8 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from vllm_ascend.quantization.quant_type import QuantType
+
 from .expert_offload_config import ExpertOffloadTopology, validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor, forward_scope
 from .expert_weight_transfer import TorchExpertTransfer
@@ -33,8 +35,8 @@ ACL_MEMCPY_DEVICE_TO_HOST = 2
 EXPERTS_PER_HOST_CHUNK = 32
 
 
-class MXFPExpertAdapter:
-    """Reuse native MXFP post-processing for bounded expert chunks."""
+class NativeExpertAdapter:
+    """Run the native scheme on bounded expert chunks, preserving its physical layout."""
 
     tensor_names: tuple[str, ...] = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
     output_names: tuple[str, ...] = tensor_names
@@ -69,6 +71,30 @@ class MXFPExpertAdapter:
             setattr(temporary_layer, name, torch.nn.Parameter(checkpoint_tensor, requires_grad=False))
         self.quant_scheme.process_weights_after_loading(temporary_layer)
         return {name: getattr(temporary_layer, name).detach() for name in self.output_names}
+
+
+class MXFPExpertAdapter(NativeExpertAdapter):
+    """MXFP uses the same four field names before and after packing."""
+
+
+class W4A8ExpertAdapter(NativeExpertAdapter):
+    """ModelSlim loads both scale biases. Compressed tensors derive them during packing."""
+
+    output_names = NativeExpertAdapter.tensor_names + ("w13_scale_bias", "w2_scale_bias")
+
+    def __init__(self, layer, quant_scheme):
+        super().__init__(layer, quant_scheme)
+        if hasattr(layer, "w13_scale_bias") != hasattr(layer, "w2_scale_bias"):
+            raise ValueError("W4A8 expert offload requires both scale biases or neither")
+        if hasattr(layer, "w13_scale_bias"):
+            self.tensor_names = self.output_names
+
+
+class W8A8ExpertAdapter(NativeExpertAdapter):
+    """Native INT8 processing reshapes offsets and derives an FP32 scale for GMM1."""
+
+    tensor_names = NativeExpertAdapter.tensor_names + ("w13_weight_offset", "w2_weight_offset")
+    output_names = tensor_names + ("w13_weight_scale_fp32",)
 
 
 class HostExpertStore:
@@ -257,7 +283,11 @@ class LayerOffloadBinding:
         self.experts_per_bank = expert_offload_config.experts_per_bank
         self.top_k = layer.top_k
         self.device = torch.device(layer.moe_config.device)
-        self.adapter = MXFPExpertAdapter(layer, quant_scheme)
+        adapter_type = {
+            QuantType.W4A8: W4A8ExpertAdapter,
+            QuantType.W8A8: W8A8ExpertAdapter,
+        }.get(quant_scheme.quant_type, MXFPExpertAdapter)
+        self.adapter = adapter_type(layer, quant_scheme)
         self.host_store = HostExpertStore(layer, self.adapter.tensor_names, owner_layout=self.owner_layout)
         self.source_provider: ExpertSourceProvider = LocalExpertSourceProvider(self.host_store, self.layer_key)
         self.slot_to_expert: tuple[int, ...]
@@ -320,7 +350,11 @@ class LayerOffloadBinding:
             )
         # Preserve Parameter objects and their loader metadata.
         for name, tensor in self.resident.items():
-            getattr(layer, name).data = tensor
+            if hasattr(layer, name):
+                getattr(layer, name).data = tensor
+            else:
+                # Derived scales and biases do not have a checkpoint Parameter.
+                setattr(layer, name, tensor)
         self.slot_to_expert = initial_experts
 
     def prepare(self, layer, topk_ids, topk_weights=None, *, use_mc2=False):

@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
@@ -133,8 +133,11 @@ def validate_expert_offload_config(
         raise ValueError("DSpark expert-pool routing requires enabled expert offload")
     if not expert_offload_config.enabled:
         return
-    if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
-        raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
+    profile = get_current_hardware_profile()
+    if profile.device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED and not profile.supports(
+        HardwareCapability.INT8_ACTIVATION_EXPERT_OFFLOAD
+    ):
+        raise ValueError("expert offload requires Ascend A3 or Ascend 950 (A5) hardware")
     if not vllm_config.model_config.enforce_eager:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
 

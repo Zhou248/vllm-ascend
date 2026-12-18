@@ -76,40 +76,58 @@ def expert_factory(load_hook_class, monkeypatch):
         layer_name="model.layers.0.mlp.experts",
         **cache_options,
     ):
-        is_fp8 = kind == "mxfp8"
-        filename, class_name = (
-            ("w8a8/w8a8_mxfp8.py", "AscendW8A8MXFP8DynamicFusedMoEMethod")
-            if is_fp8
-            else ("w4a8/w4a8_mxfp4.py", "AscendW4A8MXFPDynamicFusedMoEMethod")
-        )
-        scheme = load_hook_class(
-            "vllm_ascend/quantization/methods/" + filename,
-            class_name,
-            {"process_weights_after_loading"},
-            object,
-            {
-                "torch": torch,
-                "torch_npu": SimpleNamespace(
-                    npu_format_cast=lambda tensor, *a, **k: tensor, float4_e2m1fn_x2=torch.uint8
-                ),
-                "MoEActivation": SimpleNamespace(SITU="situ"),
-                "get_current_vllm_config": lambda: None,
-                "use_cann_megamoe": lambda _: False,
-                "ACL_FORMAT_FRACTAL_NZ": 29,
-                "fp4_packed_nz": fp4_packed_nz,
-                "fp4_semantic_nz": fp4_semantic_nz,
-                "mxfp8_nz": mxfp8_nz,
-                "maybe_trans_nz_with_scale": lambda weight, scale, **k: (
-                    weight.transpose(1, 2).contiguous(),
-                    scale.transpose(1, 2).contiguous(),
-                ),
-                "is_internal_npu_format": lambda _: False,
-                "can_use_gmm_swiglu_oai_mx_quant": lambda *a, **k: False,
-            },
-            helpers={"_process_batched_weights", "_is_situ", "_w13_cast_spec"},
-        )()
-        scheme.group_size = 32
-        scheme.quant_type = QuantType.W8A8MXFP if is_fp8 else QuantType.W4A8MXFP
+        integer = kind in ("w4a8", "w8a8")
+        if integer:
+            from vllm_ascend.quantization.methods.w4a8 import w4a8
+            from vllm_ascend.quantization.methods.w8a8 import w8a8_dynamic
+
+            module = w4a8 if kind == "w4a8" else w8a8_dynamic
+            cls = (
+                w4a8.AscendW4A8DynamicFusedMoEMethod
+                if kind == "w4a8"
+                else w8a8_dynamic.AscendW8A8DynamicFusedMoEMethod
+            )
+            scheme = object.__new__(cls)
+            scheme.quant_method = w4a8.ASCEND_QUANTIZATION_METHOD
+            scheme.tp_size = 1
+            monkeypatch.setattr(module, "draft_megamoe_requires_mxfp", lambda: True)
+            monkeypatch.setattr(w8a8_dynamic, "get_ascend_config", lambda: SimpleNamespace(enable_fused_mc2=0))
+            monkeypatch.setattr(torch.Tensor, "npu", lambda t: t, raising=False)
+        else:
+            is_fp8 = kind == "mxfp8"
+            filename, class_name = (
+                ("w8a8/w8a8_mxfp8.py", "AscendW8A8MXFP8DynamicFusedMoEMethod")
+                if is_fp8
+                else ("w4a8/w4a8_mxfp4.py", "AscendW4A8MXFPDynamicFusedMoEMethod")
+            )
+            scheme = load_hook_class(
+                "vllm_ascend/quantization/methods/" + filename,
+                class_name,
+                {"process_weights_after_loading"},
+                object,
+                {
+                    "torch": torch,
+                    "torch_npu": SimpleNamespace(
+                        npu_format_cast=lambda tensor, *a, **k: tensor, float4_e2m1fn_x2=torch.uint8
+                    ),
+                    "MoEActivation": SimpleNamespace(SITU="situ"),
+                    "get_current_vllm_config": lambda: None,
+                    "use_cann_megamoe": lambda _: False,
+                    "ACL_FORMAT_FRACTAL_NZ": 29,
+                    "fp4_packed_nz": fp4_packed_nz,
+                    "fp4_semantic_nz": fp4_semantic_nz,
+                    "mxfp8_nz": mxfp8_nz,
+                    "maybe_trans_nz_with_scale": lambda weight, scale, **k: (
+                        weight.transpose(1, 2).contiguous(),
+                        scale.transpose(1, 2).contiguous(),
+                    ),
+                    "is_internal_npu_format": lambda _: False,
+                    "can_use_gmm_swiglu_oai_mx_quant": lambda *a, **k: False,
+                },
+                helpers={"_process_batched_weights", "_is_situ", "_w13_cast_spec"},
+            )()
+            scheme.group_size = 32
+            scheme.quant_type = QuantType.W8A8MXFP if is_fp8 else QuantType.W4A8MXFP
         scheme.use_expert_weight_list = False
         layer = torch.nn.Module()
         local_experts = experts // ep_size
@@ -121,12 +139,18 @@ def expert_factory(load_hook_class, monkeypatch):
             placement_strategy="linear", tp_size=1, num_fused_shared_experts=0,
         )
         layer.moe_config = SimpleNamespace(device="cpu", is_sequence_parallel=False, has_bias=False)
-        for name in MXFPExpertAdapter.tensor_names:
-            output = 128 if name.startswith("w13") else 64
-            width = 2 if name.endswith("_scale") else (64 if is_fp8 else 32)
-            dtype = torch.float8_e4m3fn if is_fp8 and name.endswith("_weight") else torch.uint8
-            param = torch.nn.Parameter(torch.empty(local_experts, output, width, dtype=dtype), requires_grad=False)
-            layer.register_parameter(name, param)
+        if integer:
+            weights = scheme.get_weight(local_experts, 64, 64, torch.bfloat16)
+            weights.update(scheme.get_dynamic_quant_param(local_experts, 64, 64, torch.bfloat16))
+            for name, tensor in weights.items():
+                layer.register_parameter(name, torch.nn.Parameter(tensor, requires_grad=False))
+        else:
+            for name in MXFPExpertAdapter.tensor_names:
+                output = 128 if name.startswith("w13") else 64
+                width = 2 if name.endswith("_scale") else (64 if is_fp8 else 32)
+                dtype = torch.float8_e4m3fn if is_fp8 and name.endswith("_weight") else torch.uint8
+                param = torch.nn.Parameter(torch.empty(local_experts, output, width, dtype=dtype), requires_grad=False)
+                layer.register_parameter(name, param)
         layer._expert_offload_binding = LayerOffloadBinding(
             layer,
             scheme,

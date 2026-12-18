@@ -20,7 +20,7 @@ from vllm_ascend.distributed.expert_transfer.global_store.directory import Canon
 from vllm_ascend.distributed.expert_transfer.global_store.provider import GlobalExpertSourceProvider
 
 
-@pytest.mark.parametrize("kind", ["mxfp4", "mxfp8"])
+@pytest.mark.parametrize("kind", ["mxfp4", "mxfp8", "w4a8", "w8a8"])
 @pytest.mark.parametrize("use_dp", [False, True], ids=["TP2-DP1", "TP1-DP2"])
 @pytest.mark.parametrize("resident_ids", [(2, 7), (2, 5), (6, 7)])
 def test_remote_residency_does_not_change_owner_or_complete_owner_pool(

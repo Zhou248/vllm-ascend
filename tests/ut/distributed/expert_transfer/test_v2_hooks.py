@@ -227,6 +227,13 @@ def test_execute_preserves_dummy_pool_and_restores_decode_phase(load_hook_class)
 
 @pytest.fixture(params=[QuantType.W4A8MXFP, QuantType.W8A8MXFP])
 def quant_methods(monkeypatch, request):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.expert_transfer.expert_offload_method.get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A5),
+    )
     scheme = SimpleNamespace(
         quant_type=request.param,
         group_size=32,

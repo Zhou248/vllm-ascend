@@ -84,8 +84,26 @@ The details of each configuration option are as follows:
 <span id="expert_offload_config"></span>**expert_offload_config**
 
 Expert offload keeps part of the MoE expert weights in CPU memory and loads
-selected experts onto the device. It requires ModelRunner V2, compatible A5
-W4A8MXFP or W8A8MXFP expert layers, and Ascend 950 hardware.
+selected experts onto the device. It requires ModelRunner V2. Ascend A3 uses
+dynamic W4A8 or W8A8 routed experts with per-channel scales. Ascend 950 (A5)
+uses W4A8MXFP or W8A8MXFP. Choose a checkpoint for the target device.
+Offload preserves the native weight format and does not convert MXFP to INT4 or INT8.
+
+For an A3 two-device eager run, use `--tensor-parallel-size 2 --enable-expert-parallel --enforce-eager`.
+The example below is for eight routed experts and top-k two. It reserves two slots
+per worker, giving four global slots. Adjust the slot count for your model so
+that `top_k <= 2 * num_device_experts < num_experts`.
+
+```json
+{
+  "enable_fused_mc2": 0,
+  "expert_offload_config": {
+    "enabled": true,
+    "num_device_experts": 2,
+    "host_storage": {"mode": "global_sharded"}
+  }
+}
+```
 
 The single-worker path remains available. The distributed eager runtime connects
 static owner shards, shared native byte sources, ordered LRC observation and the

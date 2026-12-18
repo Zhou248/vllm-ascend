@@ -302,7 +302,7 @@ def _verify_failed_round(binding, layer, manager, runtime, rank, size, use_dp):
         binding.prepare(layer, ids, weights)
 
 
-@pytest.mark.parametrize("kind", ["mxfp4", "mxfp8"])
+@pytest.mark.parametrize("kind", ["mxfp4", "mxfp8", "w4a8", "w8a8"])
 @pytest.mark.parametrize("size", [2, 3, 4, 8], ids=lambda size: f"EP{size}")
 @pytest.mark.parametrize("use_dp", [False, True], ids=["TP-only", "DP-only"])
 def test_eager_ep_real_processes(expert_factory, manager_factory, native_runtime, tmp_path, kind, size, use_dp):

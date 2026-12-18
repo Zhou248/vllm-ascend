@@ -707,14 +707,17 @@ class CpuAlloc:
         thread_message, _ = execute_command(["ps", "-Te"])
         threads_map = self.get_threads_map(thread_message)
         main_pid = str(psutil.Process().pid)
-        self.bind(main_pid, self.assign_main[self.current_npu], True)
+        self._bind_worker_threads(main_pid)
         for thread_id in threads_map.get(main_pid, {}).get("acl_thread", []):
             self.bind(thread_id, self.assign_acl[self.current_npu], False)
         for thread_id in threads_map.get(main_pid, {}).get("release_thread", []):
             self.bind(thread_id, self.assign_rel[self.current_npu], False)
 
     def bind_ascend_950_threads(self) -> None:
-        main_pid = str(psutil.Process().pid)
+        self._bind_worker_threads(str(psutil.Process().pid))
+
+    def _bind_worker_threads(self, main_pid: str) -> None:
+        """Reserve H2H cores inside the worker pool before binding ACL and release threads."""
         cpus = self.assign_main[self.current_npu]
         tids = self.h2h_tids
         if not tids:

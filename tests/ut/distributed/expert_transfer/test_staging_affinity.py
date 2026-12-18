@@ -116,3 +116,16 @@ def test_peer_prefault_preserves_shared_mapping(expert_factory, native_runtime):
             peer.close()
     finally:
         owner.close()
+
+
+def test_physical_link_matrix_uses_disjoint_slices(monkeypatch):
+    monkeypatch.setattr(
+        coordinator, "current_platform", SimpleNamespace(visible_device_id_to_physical_device_id=lambda idx: 1 - idx)
+    )
+    topology = "  Phy-ID0 Phy-ID1\nPhy-ID0 X SIO\nPhy-ID1 SIO X"
+    monkeypatch.setattr(coordinator.subprocess, "check_output", lambda *a, **kw: topology)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda tid: set(range(8, 24)))
+    assert coordinator._resolve_staging_cpus(SimpleNamespace(index=0)) == set(range(16, 24))
+    assert coordinator._resolve_staging_cpus(SimpleNamespace(index=1)) == set(range(8, 16))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda tid: set(range(4)))
+    assert not coordinator._resolve_staging_cpus(SimpleNamespace(index=0))

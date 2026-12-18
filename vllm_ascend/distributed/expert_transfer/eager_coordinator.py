@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import subprocess
 from contextlib import contextmanager
@@ -51,7 +52,15 @@ def _resolve_staging_cpus(device):
         output = subprocess.check_output(
             ["npu-smi", "info", "-t", "topo"], text=True, timeout=TOPO_TIMEOUT_SECONDS, stderr=subprocess.DEVNULL
         )
-        cpus = _staging_cpus(npu, DeviceInfo.parse_topo_output(output), os.sched_getaffinity(0))
+        allowed = os.sched_getaffinity(0)
+        topology = DeviceInfo.parse_topo_output(output)
+        if not topology:
+            # A3 reports a link matrix with Phy-ID rows but no CPU column.
+            # Use disjoint global slices without claiming NUMA locality.
+            ids = [int(rank) for rank in re.findall(r"^Phy-ID(\d+)\s", output, re.MULTILINE)]
+            if npu in ids and len(allowed) >= PACK_THREADS * len(ids):
+                topology = {rank: sorted(allowed) for rank in ids}
+        cpus = _staging_cpus(npu, topology, allowed)
     except (AttributeError, ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         logger.warning("Expert H2H using inherited CPU affinity: %s", exc)
         return set()

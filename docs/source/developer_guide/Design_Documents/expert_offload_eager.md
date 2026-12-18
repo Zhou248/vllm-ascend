@@ -5,8 +5,19 @@
 The runtime connects the existing owner storage, global routing snapshots,
 LRC and deterministic placement planner. Supported runtime topologies are
 TP>1/DP1 and TP1/DP>1 with static EP size P=TP*DP, in one container and PID
-namespace on Ascend 950. Runtime admission follows the actual EP group size.
-The native quantization methods remain W4A8MXFP and W8A8MXFP.
+namespace. Runtime admission follows the actual EP group size.
+
+Ascend 950 uses W4A8MXFP and W8A8MXFP. A3 uses per-channel dynamic W4A8
+and W8A8. A3 runs the native scheme on each owner row before publishing
+the NZ storage. W4A8 transfers both scale biases, including those computed
+from compressed tensors. W8A8 transfers the FP32 GMM1 scale created during
+post-processing. The full pool and resident slots use identical field sets.
+The two-device A3 test uses generated ModelSlim checkpoints in eager mode.
+Run `pytest tests/e2e/pull_request/two_card/test_expert_offload_a3.py` in an
+A3 environment with two visible devices. The test matches the communication
+method on the non-offloaded reference to isolate weight movement. It does
+not establish parity with the automatic reference dispatch policy. The MXFP
+results below refer to A5.
 
 CPU tests use real 2/3/4/8-process Gloo exchanges with native-layout and ACL doubles.
 They verify physical bytes and deterministic weighted outputs, not real NPU GMM
@@ -82,7 +93,7 @@ CPU list with the calling thread's allowed CPUs. Devices sharing a list use
 separate slices when each can retain at least four CPUs. The packing threads
 inherit this affinity. Pinned allocation and the owner's first writes to shared
 pages run under the same temporary mask. The original mask is restored after
-each scope. If topology is unavailable or fewer than four local CPUs are
+each scope. For A3 link matrices without a CPU column, workers split the allowed CPU set by physical device ID when each can retain four CPUs. This fallback does not guarantee NUMA locality. If topology is unavailable or fewer than four local CPUs are
 allowed, packing retains the existing affinity. Memory placement is best effort.
 The staging code does not migrate existing pages.
 
@@ -93,7 +104,7 @@ page-table memory in each process. It preserves the shared physical bytes.
 The startup log reports `peer_prefault_bytes`, `prefault_ms` and
 `fallback_shards`. Pages can still be reclaimed later.
 
-On Ascend 950 with CPU binding enabled, the final worker binding after graph
+On A3 and Ascend 950 with CPU binding enabled, the final worker binding after graph
 capture takes precedence over the initial mask. The four H2H threads use
 distinct physical cores from the worker's final CPU pool. When at least eight
 physical cores are available, the other threads in this worker avoid those

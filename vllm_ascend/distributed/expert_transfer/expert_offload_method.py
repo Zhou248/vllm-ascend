@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.quant_type import QuantType
 
@@ -27,10 +28,16 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
                 "selected quantization method does not support expert offload; "
                 "a supported Ascend quantized routed-expert scheme is required"
             )
-        if native_method.quant_method.quant_type not in (QuantType.W4A8MXFP, QuantType.W8A8MXFP):
-            raise ValueError(
-                f"expert offload supports only W4A8-MXFP and W8A8-MXFP; got {native_method.quant_method.quant_type}"
-            )
+        profile = get_current_hardware_profile()
+        quant_type = native_method.quant_method.quant_type
+        if profile.device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED:
+            supported = (QuantType.W4A8MXFP, QuantType.W8A8MXFP)
+        elif profile.supports(HardwareCapability.INT8_ACTIVATION_EXPERT_OFFLOAD):
+            supported = (QuantType.W4A8, QuantType.W8A8)
+        else:
+            supported = ()
+        if quant_type not in supported:
+            raise ValueError(f"expert offload on this hardware requires one of {supported}; got {quant_type}")
         super().__init__(native_method.quant_method, moe_config)
         self.expert_offload_config = expert_offload_config
 
