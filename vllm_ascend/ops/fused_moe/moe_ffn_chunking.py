@@ -258,6 +258,64 @@ def slice_fused_experts_input_along_tokens(
     )
 
 
+def mega_moe_chunk_rows(size: int, rank_limit: int, ep: int, topk: int, recv_limit: int) -> int:
+    """A worst-case bound even if every top-k assignment hits the same rank."""
+    if min(size, rank_limit, ep, topk) < 1 or recv_limit < 0:
+        raise ValueError("Invalid MegaMoE chunk limits")
+    rows = min(size, rank_limit)
+    if recv_limit:
+        rows = min(rows, recv_limit // (ep * topk))
+    if not rows:
+        raise ValueError("mega_moe_max_tokens cannot cover even one row from each EP rank")
+    return rows
+
+
+def run_bounded_mega_moe(data: MoEFusedExpertsInput, size: int, group, topk: int, run_one, *, has_lora=False):
+    """Keep the A3 uniform MC2 layout even on short or idle ranks.
+
+    This path owns a smaller symmetric buffer. Never fall back to a full
+    dispatch into that buffer, even if only one rank cannot slice its input.
+    """
+    n = data.hidden_states.shape[0]
+    mask = data.routing.mc2_mask
+    valid = (
+        not has_lora
+        and can_slice_routing(data)
+        and data.topk_ids.shape == data.topk_weights.shape == (n, topk)
+        and (mask is None or mask.shape == (n,))
+    )
+    rows = torch.tensor([n, int(not valid)], dtype=torch.int64, device="cpu")
+    if group.world_size > 1:
+        torch.distributed.all_reduce(rows, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group)
+    max_rows, invalid = rows.tolist()
+    if invalid:
+        raise ValueError("MegaMoE bounded dispatch needs sliceable routing on all ranks and no LoRA")
+    # CANN needs a nonempty input. Mask all dummy assignments from dispatch.
+    padded = max(1, max_rows)
+    if n < padded:
+
+        def pad(tensor):
+            return torch.cat((tensor, tensor.new_zeros((padded - n, *tensor.shape[1:]))))
+
+        scale = data.routing.pertoken_scale
+        active = torch.arange(padded, device=data.hidden_states.device) < n if mask is None else pad(mask)
+        routing = replace(data.routing, mc2_mask=active, pertoken_scale=None if scale is None else pad(scale))
+        ids = data.topk_ids
+        dummy = torch.arange(topk, device=ids.device, dtype=ids.dtype).expand(padded - n, -1)
+        data = replace(
+            data,
+            hidden_states=pad(data.hidden_states),
+            topk_ids=torch.cat((ids, dummy)),
+            topk_weights=pad(data.topk_weights),
+            routing=routing,
+        )
+    elif mask is None:
+        active = torch.ones(n, device=data.hidden_states.device, dtype=torch.bool)
+        data = replace(data, routing=replace(data.routing, mc2_mask=active))
+    result = run_routed_chunks(data, (padded + size - 1) // size, run_one)
+    return result if n == padded else replace(result, routed_out=result.routed_out[:n])
+
+
 def run_routed_chunks(data: MoEFusedExpertsInput, count: int, run_one):
     """Use the original v0.34 dispatch+MLP+combine for each balanced slice."""
     rows = data.hidden_states.shape[0]

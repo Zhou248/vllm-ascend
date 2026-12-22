@@ -42,7 +42,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_attention_chunking` | bool | `false` | Eager causal text prefill with DCP size 1. Chunk DeepSeek V4 DSA cache writes and queries, including PCP. RoPE SFA supports TP=DP=1 with or without PCP. In PCP prefill, tile local projections, cache writes, Indexer and full-weight output projections. Keep rank-padded KV gathers and shared TopK at batch scope. Enable `enable_attn_chunk` separately for sparse attention and V up-projection. Unsupported layouts retain the default path. |
 | `attention_chunk_size` | int | `8192` | Positive token limit per prefill stage. Applied independently to restored global rows and local PCP queries. Does not change scheduler limits. |
 | `enable_ffn_chunking` | bool | `false` | Eager routed expert chunking and DeepSeek V4 HC head chunking. AllToAll and fused MC2 (including MegaMoE) align dispatch counts across EP ranks. Chunked AllToAll exchanges 4096-wide BF16 outputs in four column tiles. AllGather and staged MC2 split eligible expert-sorted MLP rows. |
-| `ffn_chunk_size` | int | `4096` | Positive target rows per FFN or HC chunk. Uneven ranks may require larger chunks. An idle rank disables collective splitting for the group. |
+| `ffn_chunk_size` | int | `4096` | Positive target rows per FFN or HC chunk. Uneven ranks may require larger chunks. An idle rank disables collective splitting unless bounded MegaMoE uses masked padding. |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `kv_trace`                  | dict | `{}`    | Per-engine KV cache address diagnostics for Model Runner V2. `enabled` defaults to `false`; `action` accepts `"log"` (default) or `"raise"`. See [KV Trace](../feature_guide/kv_trace.md). |
@@ -68,6 +68,8 @@ The following table lists additional configuration options available in vLLM Asc
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
 | `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
+| `enable_mega_moe_chunk_capacity` | bool | `False` | Size the CANN MegaMoE buffer for bounded FFN slices. Requires eager execution, FFN chunking, fused MC2 mode 2 and uniform masked dispatch on A2/A3. A positive receive limit caps rows at the limit divided by EP size and top-k, rounded down. All ranks agree on padding before dispatch. This can increase collective count. |
+| `release_pcp_sampling_hidden_states` | bool | `False` | With the [vLLM 0.34 runner patch](#pcp-and-megamoe-peak-memory), drop the restored PCP sampling tensor after both prompt scoring calls and before draft proposal. The local draft tensor stays live. V2 runner only. |
 | `mega_moe_max_tokens`               | int  | `65536` | Reference per-rank token capacity after dispatch in the fused MC2/MegaMoe path. It is passed as `dispatch_ffn_combine`'s `max_output_size` and CANN MegaMoe buffer's `max_recv_token_num`. If a rank's actual MoE load exceeds this value, precision degradation may occur. The absolute safe upper bound is `num_max_tokens_per_rank * int(self.token_dispatcher.ep_world_size) * min(num_topk, expert_per_rank)`, but using it directly can consume very large device memory. Tune this value based on actual expert load distribution. |
 | `msmonitor_use_daemon`              | bool | `False` | Whether to use daemon mode for msmonitor. The legacy `MSMONITOR_USE_DAEMON` environment variable is no longer supported. |
 | `enable_mlapo`                      | bool | `True`  | Whether to enable MLAPO (Model Layer-wise Adaptive Parallel Optimization). The legacy `VLLM_ASCEND_ENABLE_MLAPO` environment variable is no longer supported. |
@@ -454,6 +456,51 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
     }
 }
 ```
+
+## PCP and MegaMoE peak memory
+
+Both options are experimental and default to off. They can be enabled independently.
+Merge the relevant keys into your existing `--additional-config` object.
+
+```json
+{
+    "enable_fused_mc2": 2,
+    "enable_ffn_chunking": true,
+    "ffn_chunk_size": 128,
+    "enable_mega_moe_chunk_capacity": true,
+    "release_pcp_sampling_hidden_states": true
+}
+```
+
+### Bound MegaMoE workspace
+
+Use eager execution with uniform masked CANN MegaMoE on A2/A3 and no LoRA.
+`enable_mega_moe_chunk_capacity` limits the symmetric receive buffer using the
+per-rank chunk size, expert parallel group size and routing top-k. A positive
+`mega_moe_max_tokens` may further reduce the chunk size. All ranks agree on
+the dispatch size and mask padding on shorter or idle ranks. This can reduce
+peak memory at the cost of more collectives and lower throughput. Benchmark
+your workload before enabling it.
+
+### Release PCP sampling states before draft proposal
+
+For `release_pcp_sampling_hidden_states`, use the V2 runner with PCP and
+speculative decoding. The restored sampling tensor is a local variable in
+the upstream runner. Apply the companion patch once to the vLLM 0.34 source
+used by your workers. From the vllm-ascend checkout, run the following
+commands with the path to that vLLM checkout.
+
+```bash
+patch_file="$PWD/tools/patches/vllm-0.34-pcp-release.patch"
+git -C /path/to/vllm apply --check "$patch_file"
+git -C /path/to/vllm apply "$patch_file"
+```
+
+Ensure all workers load the patched vLLM code before starting the service.
+The patch releases the global tensor reference after prompt scoring and
+preserves the rank-local draft input. It does not change the startup KV
+cache estimate. The runner rejects this option if the patch is missing.
+Remove the patch when upstream vLLM provides equivalent lifetime management.
 
 ## GDN internal prefill checkpoints
 

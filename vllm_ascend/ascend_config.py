@@ -691,6 +691,8 @@ class AscendConfig:
     # Chunk sizes are local token counts. All extensions default to off.
     enable_ffn_chunking: bool = False
     ffn_chunk_size: int = 4096
+    enable_mega_moe_chunk_capacity: bool = False
+    release_pcp_sampling_hidden_states: bool = False
     enable_attention_chunking: bool = False
     attention_chunk_size: int = 8192
     enable_force_eplb: bool = False
@@ -804,6 +806,8 @@ class AscendConfig:
     def _validate_user_input_ranges(self):
         if self.ffn_chunk_size <= 0 or self.attention_chunk_size <= 0:
             raise ValueError("ffn_chunk_size and attention_chunk_size must be positive")
+        if self.enable_mega_moe_chunk_capacity and (not self.enable_ffn_chunking or self.enable_fused_mc2 != 2):
+            raise ValueError("MegaMoE chunk capacity requires enable_ffn_chunking=True and enable_fused_mc2=2")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
@@ -818,6 +822,8 @@ class AscendConfig:
             # with the shared expert fused into the operator.
             self.megamoe_shared_expert_fusion = self.enable_fused_mc2 == 3
             self._megamoe_supported = importlib.util.find_spec("cann_ops_transformer") is not None
+            if self.enable_mega_moe_chunk_capacity and not self._megamoe_supported:
+                raise ValueError("MegaMoE chunk capacity requires cann_ops_transformer")
             if self.enable_fused_mc2 == 3 and not self._megamoe_supported:
                 logger.warning_once(
                     "enable_fused_mc2=3 requires the cann_ops_transformer package; "

@@ -182,6 +182,10 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
+        if getattr(self.ascend_config, "release_pcp_sampling_hidden_states", False) is True:
+            if not hasattr(GPUModelRunner, "release_pcp_sampling_hidden_states"):
+                raise RuntimeError("Apply the vLLM 0.34 PCP sampling release patch before enabling early release")
+            self.release_pcp_sampling_hidden_states = True
         model_config = getattr(vllm_config, "model_config", None)
         self._is_diffusion_gemma = getattr(model_config, "architecture", None) == "DiffusionGemmaForBlockDiffusion"
         if self._is_diffusion_gemma:

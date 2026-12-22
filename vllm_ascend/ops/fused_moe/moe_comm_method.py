@@ -38,6 +38,8 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dis
 from vllm_ascend.ops.fused_moe.moe_ffn_chunking import (
     aligned_chunk_count,
     can_slice_routing,
+    mega_moe_chunk_rows,
+    run_bounded_mega_moe,
     run_moe_ffn_in_token_chunks,
     run_routed_chunks,
     supports_moe_ffn_chunking,
@@ -141,6 +143,16 @@ class MoECommMethod(ABC):
         return hidden_states
 
     def fused_experts(self, fused_experts_input: MoEFusedExpertsInput, quant_method=None):
+        bounded_rows = getattr(self, "_mega_chunk_rows", 0)
+        if bounded_rows and _EXTRA_CTX.use_mega_moe:
+            return run_bounded_mega_moe(
+                fused_experts_input,
+                bounded_rows,
+                get_mc2_group(),
+                self.moe_config.experts_per_token,
+                lambda chunk: self._fused_experts_once(chunk, quant_method, chunked=True),
+                has_lora=self.lora_context is not None,
+            )
         size = getattr(self, "_ffn_chunk_size", 0)
         if size and isinstance(self, (AlltoAllCommImpl, FusedMC2CommImpl)):
             data = fused_experts_input
@@ -347,6 +359,18 @@ class FusedMC2CommImpl(MoECommMethod):
         super().__init__(moe_config)
         self._mega_moe_hccl_state_stale = False
         self.enable_fused_mc2 = get_ascend_config().enable_fused_mc2
+        self._mega_chunk_rows = 0
+        cfg = get_ascend_config()
+        if getattr(cfg, "enable_mega_moe_chunk_capacity", False) is True:
+            if is_950() or self.token_dispatcher.global_bs != 0 or not is_mega_moe_supported():
+                raise ValueError("MegaMoE chunk capacity requires uniform masked CANN MegaMoE on A2/A3")
+            self._mega_chunk_rows = mega_moe_chunk_rows(
+                self._ffn_chunk_size,
+                self.token_dispatcher.max_num_tokens_per_rank,
+                self.token_dispatcher.ep_world_size,
+                moe_config.experts_per_token,
+                cfg.mega_moe_max_tokens,
+            )
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported():
             self.mega_moe_symm_buffer = None
             self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops()
@@ -496,7 +520,10 @@ class FusedMC2CommImpl(MoECommMethod):
         # times and HCCL aborts (SUSPECT REMOTE ERROR 507057). So this value
         # must be derived ONLY from rank-invariant, compile-time config,
         # NEVER from the current forward's per-rank token count.
-        if self.token_dispatcher.global_bs > 0:
+        bounded_rows = getattr(self, "_mega_chunk_rows", 0)
+        if bounded_rows:
+            num_max_tokens_per_rank = bounded_rows
+        elif self.token_dispatcher.global_bs > 0:
             # global_bs = num_tokens_per_tp_rank * ep_world_size (compile-time).
             num_max_tokens_per_rank = max(
                 1,
@@ -520,7 +547,11 @@ class FusedMC2CommImpl(MoECommMethod):
         # keeps the memory/performance tradeoff for prefill-heavy workloads.
         # Node roles do not matter: every node just forwards 0 or its config.
         configured_max_recv_token_num = get_ascend_config().mega_moe_max_tokens
-        if configured_max_recv_token_num > 0:
+        if bounded_rows:
+            # The group agrees on the same row count before every dispatch.
+            # Count all assignments even for repeated expert IDs.
+            max_recv_token_num = bounded_rows * int(self.token_dispatcher.ep_world_size) * num_topk
+        elif configured_max_recv_token_num > 0:
             # absolute_safe_max_recv_token_num is the max value required by mega moe api
             max_recv_token_num = min(configured_max_recv_token_num, absolute_safe_max_recv_token_num)
             logger.warning_once(
@@ -584,7 +615,7 @@ class FusedMC2CommImpl(MoECommMethod):
         # branch); assert the subtype so mypy resolves it off the base class.
         assert isinstance(self.token_dispatcher, TokenDispatcherWithMC2)
         num_tokens = fused_experts_input.hidden_states.shape[0]
-        num_max_tokens = self.token_dispatcher.max_num_tokens_per_rank
+        num_max_tokens = getattr(self, "_mega_chunk_rows", 0) or self.token_dispatcher.max_num_tokens_per_rank
         if num_tokens > num_max_tokens:
             raise ValueError(
                 f"MegaMoe received {num_tokens} tokens per rank, but its symmetric buffer "
