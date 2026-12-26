@@ -676,3 +676,22 @@ def test_pcp_transport_extent_matches_current_partition(counts, starts, prompt_l
     manager.set_dispatch_batch_req_state(state)
     assert rows == manager.get_num_tokens_for_dispatch(lengths, phases)
     assert rows <= 2176
+
+
+@pytest.mark.parametrize("sharded,adaptive,dcp,width,rows", [
+    (True, False, 1, 3, 4770), (False, False, 1, 3, 5248),
+    (True, True, 1, 3, 16384), (True, False, 2, 3, 16384),
+    (True, False, 1, 4, 6016),
+])
+def test_dspark_transport_rows(sharded, adaptive, dcp, width, rows):
+    plan = StagePlan.build(SawtoothConfig(True, 2), 4, 2)
+    transport = make_transport(plan, 0, slots=3)
+    transport.tp = None
+    transport.max_tokens = 16384
+    spec = SimpleNamespace(method="dspark", num_speculative_tokens=width, enable_adaptive_verification=adaptive)
+    transport.config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=384), speculative_config=spec)
+    manager = SimpleNamespace(pcp_world_size=4, dcp_world_size=dcp, shard_decode_requests=sharded)
+    model = SimpleNamespace(get_sawtooth_carry_schema=lambda edge, n: {"x": ((n, 3), torch.float32)})
+    transport.initialize_buffers(model, manager)
+    assert transport.reserved_bytes == 9 * rows * 3 * 4
+    assert len({v["x"].data_ptr() for v in transport.buffers.values()}) == 9

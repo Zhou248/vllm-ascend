@@ -63,3 +63,30 @@ def test_warmup_adds_graph_once_to_saved_profile_base():
     assert requested - non_kv - margin == 14
     # Eager uses the same persistent budget, with no graph addition.
     assert sawtooth_warmup_non_kv(result.non_kv, 0) == result.non_kv
+
+
+def test_compact_stage_limit(monkeypatch):
+    from types import SimpleNamespace as NS
+    from vllm.config import CUDAGraphMode
+    from vllm_ascend.worker.v2.sawtooth_memory import local_stage_rows, share_decode_pool
+    monkeypatch.delenv("SAW_V41_COMPACT", raising=False)
+    assert local_stage_rows(None) is None
+    monkeypatch.setenv("SAW_V41_COMPACT", "1")
+    c = NS(parallel_config=NS(pipeline_parallel_size=2, prefill_context_parallel_size=4,
+           decode_context_parallel_size=1, tensor_parallel_size=1, data_parallel_size=1,
+           pcp_shard_decode_requests=True),
+           speculative_config=NS(method="dspark", num_speculative_tokens=3, enable_adaptive_verification=False),
+           scheduler_config=NS(max_num_batched_tokens=16384, max_num_seqs=384),
+           compilation_config=NS(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+               max_cudagraph_capture_size=1024, compile_sizes=[], cudagraph_capture_sizes=[4,1024]),
+           model_config=NS(enforce_eager=False))
+    for n, rows in [(384, 6016), (256, 5376), (192, 5056)]:
+        c.scheduler_config.max_num_seqs = n
+        assert local_stage_rows(c) == rows
+    c.compilation_config.compile_sizes = [8192]
+    assert local_stage_rows(c) == 8192
+    monkeypatch.setenv("SAW_V41_POOL", "1")
+    assert share_decode_pool(c)
+    c.speculative_config.enable_adaptive_verification = True
+    assert not share_decode_pool(c)
+    assert local_stage_rows(c) is None

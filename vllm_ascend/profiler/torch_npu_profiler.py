@@ -48,7 +48,7 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
             )
 
         experimental_config = torch_npu.profiler._ExperimentalConfig(
-            export_type=torch_npu.profiler.ExportType.Text,
+            export_type=[torch_npu.profiler.ExportType.Text, torch_npu.profiler.ExportType.Db],
             profiler_level=torch_npu.profiler.ProfilerLevel.Level1,
             msprof_tx=False,
             aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
@@ -64,6 +64,7 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
                 torch_npu.profiler.ProfilerActivity.CPU,
                 torch_npu.profiler.ProfilerActivity.NPU,
             ],
+            record_shapes=True,
             with_stack=False,
             profile_memory=profiler_config.torch_profiler_with_memory,
             # NOTE: torch_npu.profiler.with_modules is equivalent to torch.profiler.with_stack.

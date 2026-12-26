@@ -1352,10 +1352,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             boundaries = sawtooth_cache_boundaries(topology, self.sawtooth_plan.stages)
             self.stage_transports = nn.ModuleDict()
             self.stage_states = {}
+            from vllm_ascend.worker.v2.sawtooth_memory import local_stage_rows
+
+            compact_rows = local_stage_rows(vllm_config)
             self.stage_cache_layer_names = {}
             for stage in self.sawtooth_plan.local_stages(get_pp_group().rank_in_group):
                 group = stage.group_id
-                shared = DeepseekV41SharedAttentionState(
+                # The first local stage owns the physical model scratch.
+                # Other stages, including the DSpark terminal, stay disjoint.
+                shared = self.shared_attention_state if compact_rows and stage.round_id == 0 else DeepseekV41SharedAttentionState(
                     torch.empty_like(self.topk_indices_buffer),
                     torch.empty_like(candidate_buffer),
                     torch.empty_like(candidate_lengths),
@@ -1506,6 +1511,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 vllm_config.compilation_config.max_cudagraph_capture_size or 0,
             )
+            if self.sawtooth_plan is not None and compact_rows:
+                # PCP hashes global IDs but materializes only local lookups.
+                self._engram_max_tokens = compact_rows
+                print("COMPACT_ENGRAM", compact_rows, flush=True)
             rotation_path = get_rotation_path(vllm_config)
             self.engram_rotated = rotation_path is not None
             engram_rotation = torch.eye(32, device=self.device)

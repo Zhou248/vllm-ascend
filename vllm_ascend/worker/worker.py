@@ -1011,6 +1011,12 @@ class NPUWorker(GPUWorker):
                 group = execution.round_id * get_pp_group().world_size + get_pp_group().rank_in_group
                 annotation = torch.profiler.record_function(
                     f"sawtooth/batch_{execution.batch_id}/group_{group}/command_{execution.command_seq}"
+                    f"/rows_{len(scheduler_output.num_scheduled_tokens)}"
+                    f"/tokens_{scheduler_output.total_num_scheduled_tokens}"
+                    f"/decode_{int(scheduler_output.sawtooth_has_decode)}"
+                    f"/long_{sum(v>4 for v in scheduler_output.num_scheduled_tokens.values())}"
+                    f"/tier_{scheduler_output.sawtooth_decode_graph_size}"
+                    f"/slot_{execution.slot_id}"
                 )
             with annotation:
                 return self._sawtooth_transport.execute_round(scheduler_output, self.model_runner)

@@ -29,7 +29,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 
 
 class SawtoothAclGraphManager(ModelAclGraphManager):
-    """One immutable stage, private pool, and descriptor-scoped attention tasks.
+    """One immutable stage and descriptor-scoped attention tasks.
 
     FULL/FULL_DECODE_ONLY use real ACL graphs. PIECEWISE uses the stage's
     independently compiled module or a private breakable runner. The stage
@@ -52,7 +52,12 @@ class SawtoothAclGraphManager(ModelAclGraphManager):
     ):
         self.stage = stage
         self.stage_model = model
-        scope = GraphParamsScope((plan_version, stage.group_id), current_platform.graph_pool_handle())
+        pool = getattr(model_runner, "saw_shared_pool", None)
+        if pool is None:
+            pool = current_platform.graph_pool_handle()
+        else:
+            print("SHARED_DECODE_POOL", stage.group_id, flush=True)
+        scope = GraphParamsScope((plan_version, stage.group_id), pool)
         super().__init__(
             vllm_config,
             device,

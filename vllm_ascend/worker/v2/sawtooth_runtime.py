@@ -13,6 +13,7 @@ from vllm.distributed import get_pp_group
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
+from vllm_ascend.worker.v2.sawtooth_memory import local_stage_rows, share_decode_pool
 from vllm_ascend.worker.v2.sawtooth_graph import SawtoothAclGraphManager, make_stage_runner_view
 
 
@@ -112,6 +113,10 @@ class SawtoothRunnerRuntime:
                     getattr(view.model_state, "decoder_replay_state", None) is not None
                     and parallel.data_parallel_size == 1
                 )
+            # Only the allocator pool is shared. Handles, descriptors, graph
+            # outputs and input addresses remain owned by individual stages.
+            if self.stages and share_decode_pool(runner.vllm_config):
+                view.saw_shared_pool = self.stages[0].manager.pool
             manager = SawtoothAclGraphManager(
                 runner.vllm_config,
                 runner.device,
@@ -135,7 +140,8 @@ class SawtoothRunnerRuntime:
         carry = None
         if not stage.is_first:
             # Incoming tensors belong to the preceding global group.
-            schema = self.original_model.get_sawtooth_carry_schema(stage.group_id - 1, runner.max_num_tokens)
+            rows = local_stage_rows(runner.vllm_config) or runner.max_num_tokens
+            schema = self.original_model.get_sawtooth_carry_schema(stage.group_id - 1, rows)
             carry = IntermediateTensors(
                 {name: torch.zeros(shape, dtype=dtype, device=runner.device) for name, (shape, dtype) in schema.items()}
             )
@@ -311,6 +317,13 @@ class SawtoothProfileRuntime(SawtoothRunnerRuntime):
             inputs, carry = self._allocate_stage_inputs(stage)
             view = SimpleNamespace(model_state=state, attn_groups=[])
             self.stages[stage.round_id] = SawtoothStageResources(stage, model, view, inputs, carry, None)
+            if carry is not None and local_stage_rows(runner.vllm_config) is not None:
+                # Physical PP1 dummy setup slices the first local input. Real
+                # execution always switches to the selected stage via activate().
+                if stage.round_id == 0 and not runner.is_first_pp_rank:
+                    runner.intermediate_tensors = carry
+                print("COMPACT_STAGE", stage.group_id, carry["hidden_states"].shape[0],
+                      sum(t.numel() * t.element_size() for t in carry.tensors.values()), flush=True)
 
     def refresh_shared_state(self):
         for resource in self.stages.values():
