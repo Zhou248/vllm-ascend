@@ -53,6 +53,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.host_submit_config import HostSubmitConfig
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
@@ -63,6 +64,7 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.target_metadata_prepare import try_target_slots
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
@@ -343,6 +345,13 @@ def scatter_cache_sk(
     # A5 PP mirrors move packed bytes verbatim. The scatter operator accepts
     # signed 8-bit elements, so use same-size views without converting data.
     if cache.dtype == torch.uint8:
+        # arch35 ScatterNdUpdateSk SIMD stores 64-bit strides but reads
+        # 32-bit strides for large views with int32 coordinates. Match the
+        # offset width for packed long-KV mirrors. Page padding counts.
+        if indices.dtype == torch.int32 and cache.shape[-1] >= 128:
+            span = (cache.shape[0] - 1) * cache.stride(0) + cache.shape[1] * cache.shape[2]
+            if span >= 2**31 - 1:
+                indices = indices.to(torch.int64)
         cache = cache.view(torch.int8)
         updates = updates.view(torch.int8)
     torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, indices, updates)
@@ -1054,6 +1063,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self.common_v41_batch_metadata: dict[Hashable, Any] = {}
         self.common_v41_smla_metadata: dict[Hashable, Any] = {}
         self._request_counts_metadata: dict[str, int] = {}
+        additional = getattr(vllm_config, "additional_config", None) or {}
+        host_submit = HostSubmitConfig(**additional.get("ascend_host_submit", {}))
+        self._fused_target_metadata = host_submit.fused_target_metadata and additional.get("sawtooth_pipeline", {}).get(
+            "enabled", False
+        )
+        self._fused_rope_gather = host_submit.fused_rope_gather and additional.get("sawtooth_pipeline", {}).get(
+            "enabled", False
+        )
         self._supports_device_ops = getattr(device, "type", "cpu") != "cpu"
         # Allocate both decode and prefill owners before graph capture.
         self._build_query_metadata = build_query_metadata
@@ -1231,6 +1248,71 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         else:
             run()
         return buffer
+
+    def _publish_a3_prefill_plan(self, shared, key, buffer, stage, make_plan, req, options, kwargs):
+        """Reuse only immutable tiling outputs within the same rank and logical chunk."""
+        cache = kwargs.get("sawtooth_sas_cache")
+        signature = None
+        replay_signature = getattr(cache, "replay_signature", None)
+        prefill = (
+            req.num_prefills > 0
+            and req.num_decodes == 0
+            and req.num_actual_reqs == req.num_reqs
+            and not kwargs.get("full_graph_mode")
+        )
+        decode = req.num_prefills == 0 and cache is not None and cache.decode_signature is not None
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        if (
+            cache is not None
+            and ((cache.enable_prefill and prefill) or (cache.enable_decode and decode))
+            and req.num_actual_tokens > 0
+            and req.causal is True
+            and not self._device_metadata_in_graph
+            and not kwargs.get("v41_prefill_override")
+            and not kwargs.get("v41_smla_override")
+            and (
+                spec is None
+                or (
+                    getattr(spec, "method", None) == "dspark"
+                    and not getattr(spec, "enable_adaptive_verification", False)
+                )
+            )
+            and req.replay_seq_lens is None
+            and (req.ori_topk_length is None or replay_signature is not None)
+            and req.ori_sparse_indices is None
+        ):
+            offsets, lengths = req.query_start_loc_cpu, req.seq_lens_cpu
+            if (
+                isinstance(offsets, torch.Tensor)
+                and offsets.device.type == "cpu"
+                and len(offsets) >= req.num_reqs + 1
+                and isinstance(lengths, torch.Tensor)
+                and lengths.device.type == "cpu"
+                and len(lengths) >= req.num_reqs
+            ):
+                signature = (
+                    "v41-a3",
+                    replay_signature,
+                    key,
+                    options,
+                    req.num_actual_tokens,
+                    req.num_input_tokens,
+                    cache.decode_signature if decode else None,
+                    req.num_actual_reqs,
+                    req.num_reqs,
+                    bool(kwargs.get("full_graph_mode")),
+                    tuple(offsets[: req.num_reqs + 1].tolist()),
+                    tuple(lengths[: req.num_reqs].tolist()),
+                )
+
+        def build():
+            if stage == DeviceMetadataStage.ATTENTION and req.num_actual_tokens == 0:
+                buffer.zero_()
+                return
+            value = make_plan() if signature is None else cache.get_or_build(signature, make_plan)
+            buffer.copy_(value)
+
+        return self._publish_task(shared, key, buffer, stage, build)
 
     def _build_batch_metadata(self, common, num_reqs, num_actual_reqs, num_input_tokens):
         (seq_lens,) = self._batch_seq_len_replay_views.get((self._seq_lens,), num_reqs)
@@ -1431,6 +1513,21 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         coordinates_output=prepared_slots,
                         flat_output=prepared_flat_slots,
                     )
+                elif getattr(self, "_fused_target_metadata", False) and try_target_slots(
+                    active_slots,
+                    req.positions,
+                    common.query_start_loc,
+                    self._slot_mapping_2d[: req.num_input_tokens],
+                    self._flat_slot_mapping[: req.num_input_tokens],
+                    actual=req.num_actual_reqs,
+                    tokens=req.num_actual_tokens,
+                    ratio=req.compress_ratio if compressed else 1,
+                    block_size=req.storage_block_size,
+                    c2=compressed and req.compress_ratio == 2,
+                    skip=kwargs.get("skip_ring_state_update", False),
+                ):
+                    prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
+                    prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
                 else:
                     if compressed and req.compress_ratio != 1:
                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
@@ -1487,7 +1584,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             if rope is None:
                 rope = self.common_v41_batch_metadata.get("rope")
             if rope is None:
-                rope = get_cos_and_sin_dsa(req.positions, use_cache=(req.num_prefills == 0 or full_graph_mode))
+                rope = get_cos_and_sin_dsa(
+                    req.positions,
+                    use_cache=(req.num_prefills == 0 or full_graph_mode),
+                    use_fused_gather=self._fused_rope_gather,
+                )
                 self.common_v41_batch_metadata["rope"] = rope
             req.cos, req.sin = rope
 
@@ -1912,12 +2013,8 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             cmp_seq_lens = req.cache_seq_lens if has_compressed else None
             cmp_residual = req.cmp_residual
 
-            def build_smla_metadata() -> None:
-                # Keep graph event frontiers stable even when this CP rank has no query.
-                if req.num_actual_tokens == 0:
-                    self._smla_metadata.zero_()
-                    return
-                value = torch.ops._C_ascend.npu_sparse_flash_mla_metadata(
+            def make_smla_plan():
+                return torch.ops._C_ascend.npu_sparse_flash_mla_metadata(
                     n_local_heads,
                     1,
                     head_dim,
@@ -1942,14 +2039,27 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     has_ori_kv=True,
                     has_cmp_kv=has_compressed,
                 )
-                self._smla_metadata.copy_(value)
 
-            req.smla_metadata = self._publish_task(
+            req.smla_metadata = self._publish_a3_prefill_plan(
                 self.common_v41_smla_metadata,
                 f"smla:c{operator_ratio}",
                 self._smla_metadata,
                 DeviceMetadataStage.ATTENTION,
-                build_smla_metadata,
+                make_smla_plan,
+                req,
+                (
+                    n_local_heads,
+                    head_dim,
+                    index_topk,
+                    operator_ratio,
+                    req.max_query_len,
+                    max_ori_seq_len,
+                    req.max_cache_seq_len,
+                    req.ori_mask_mode,
+                    req.ori_win_left,
+                    req.ori_win_right,
+                ),
+                kwargs,
             )
 
 
@@ -2073,8 +2183,8 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                     self._qli_metadata.copy_(value)
             else:
 
-                def build_qli_metadata() -> None:
-                    value = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
+                def make_qli_plan():
+                    return torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
                         int(get_config_value(text_config, "index_n_heads")),
                         1,
                         int(get_config_value(text_config, "index_head_dim")),
@@ -2091,7 +2201,25 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
                         mask_mode=3,
                         cmp_ratio=req.compress_ratio,
                     )
-                    self._qli_metadata.copy_(value)
+
+                req.qli_metadata = self._publish_a3_prefill_plan(
+                    self.common_v41_batch_metadata,
+                    f"qli:c{req.compress_ratio}",
+                    self._qli_metadata,
+                    DeviceMetadataStage.INDEXER,
+                    make_qli_plan,
+                    req,
+                    (
+                        int(get_config_value(text_config, "index_n_heads")),
+                        int(get_config_value(text_config, "index_head_dim")),
+                        index_topk,
+                        req.max_query_len,
+                        req.max_cache_seq_len,
+                        req.compress_ratio,
+                    ),
+                    kwargs,
+                )
+                return
 
             req.qli_metadata = self._publish_task(
                 self.common_v41_batch_metadata,

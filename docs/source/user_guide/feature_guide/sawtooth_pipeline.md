@@ -36,3 +36,15 @@ Padding never creates scheduler requests or advances an extra token. A padded
 single-batch split is mutually exclusive with native staggering and requires
 non-speculative decode. Mixed batches, unsupported shapes and requests with
 pending dependencies remain subject to normal eligibility and KV checks.
+
+## Context parallelism and scheduling
+
+For PP2 with TP1 and DP1, PCP4 and PCP8 use rank-local activation sizes.
+The scheduler can balance adjacent prefill chunks and plan a decode partner
+at the phase boundary. It cannot move a request ahead of its previous
+sample. The implementation keeps graph admission separate from chunk
+selection. The optional fused preparation paths have per-operation guards.
+
+Review the [runtime settings](../../developer_guide/sawtooth_runtime_config.md)
+and the A5 DSpark example in `examples/sawtooth` before enabling these
+options. Validate the model, graph buckets and topology on the target NPUs.

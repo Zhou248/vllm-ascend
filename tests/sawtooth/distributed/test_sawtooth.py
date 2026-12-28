@@ -118,7 +118,7 @@ def test_dspark_rejects_unimplemented_combinations(scope, field, value, message)
 
 
 @pytest.mark.parametrize("pcp,tp,pp", [(4, 1, 2), (8, 1, 2), (2, 1, 2), (4, 2, 2), (8, 2, 2), (4, 1, 1), (8, 1, 1)])
-def test_reject_pcp_before_sharded_transport(pcp, tp, pp):
+def test_pcp4_or_8_tp1_pp2_capability_is_supported(pcp, tp, pp):
     from vllm_ascend.sawtooth.config import validate_sawtooth_capabilities
 
     config = SimpleNamespace(
@@ -128,8 +128,11 @@ def test_reject_pcp_before_sharded_transport(pcp, tp, pp):
             prefill_context_parallel_size=pcp, tensor_parallel_size=tp, pipeline_parallel_size=pp
         ),
     )
-    with pytest.raises(ValueError, match="PCP"):
+    if pcp in (4, 8) and tp == 1 and pp == 2:
         validate_sawtooth_capabilities(config)
+    else:
+        with pytest.raises(ValueError, match="PCP outside"):
+            validate_sawtooth_capabilities(config)
 
 
 def test_sas_metadata_reuse_is_explicit_and_requires_boolean():
@@ -163,9 +166,11 @@ def test_decode_sas_reuse_config_is_explicit_and_boolean():
 
 
 @pytest.mark.parametrize("pcp", [4, 8])
-def test_dspark_rejects_pcp_before_sharded_transport(pcp):
+def test_dspark_pcp_requires_tp1_and_keeps_draft_safety_checks(pcp):
     config = dspark_config()
     config.parallel_config.prefill_context_parallel_size = pcp
     config.parallel_config.tensor_parallel_size = 1
-    with pytest.raises(ValueError, match="PCP"):
+    assert get_sawtooth_plan(config, 43).num_groups == 4
+    config.speculative_config.enforce_eager = False
+    with pytest.raises(ValueError, match="draft graph capture"):
         get_sawtooth_plan(config, 43)

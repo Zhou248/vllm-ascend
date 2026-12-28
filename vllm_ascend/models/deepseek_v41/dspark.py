@@ -33,6 +33,7 @@ from vllm.model_executor.models.qwen3_dspark import DSparkConfidenceHead, DSpark
 from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
 from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
@@ -57,6 +58,7 @@ from vllm_ascend.models.deepseek_v41.model import (
     prepare_mega_gate_image_mask,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
+from vllm_ascend.ops.triton.draft_prepare import try_fused_hc_seed, try_fused_slot_coordinates
 from vllm_ascend.utils import normalize_deepseek_v41_config
 
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
@@ -187,6 +189,9 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         config = normalize_deepseek_v41_config(draft_model_config.hf_text_config)
         self.config = config
         self.hc_mult = config.hc_mult
+        self.fused_draft_prepare = (
+            get_ascend_config().ascend_host_submit.fused_draft_prepare and vllm_config.speculative_config.enforce_eager
+        )
         self.hidden_size = config.hidden_size
         self.block_size = int(config.dspark_block_size)
         self.target_layer_ids = list(config.dspark_target_layer_ids)
@@ -301,6 +306,10 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 kind="win",
             )
             return
+        if slot_mapping.ndim == 1 and getattr(self, "fused_draft_prepare", False):
+            coordinates = try_fused_slot_coordinates(slot_mapping, cache.block_size)
+            if coordinates is not None:
+                slot_mapping = coordinates
         if slot_mapping.ndim == 1:
             valid = slot_mapping >= 0
             physical = slot_mapping.clamp_min(0)
@@ -322,9 +331,15 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                 )
             hidden_states = sp_shard(hidden_states)
             input_ids = sp_shard(input_ids)
-        hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
-        pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
-        pre_mix[:, 0] = 1.0
+        prepared = (
+            try_fused_hc_seed(hidden_states, self.hc_mult) if getattr(self, "fused_draft_prepare", False) else None
+        )
+        if prepared is not None:
+            hidden_states, pre_mix = prepared
+        else:
+            hidden_states = hidden_states.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+            pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
+            pre_mix[:, 0] = 1.0
         last_layer = None
         mhc_state = DecoderMHCState(image_token_mask=prepare_mega_gate_image_mask(input_ids, self.config))
         layers = tuple(self.layers.values())
@@ -715,10 +730,13 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         if stage == self.model.num_dspark_layers - 1 and rest.startswith("confidence_head."):
             return f"model.{rest}"
 
-        if stage == 0 and rest == "embed.weight":
-            return "model.embed_tokens.weight"
-        if stage == self.model.num_dspark_layers - 1 and rest == "head.weight":
-            return "lm_head.weight"
+        # The serial draft embeds once, before block 0, and computes logits
+        # once, after its final block. Some checkpoints also contain tables
+        # from intermediate training heads which have no inference consumer.
+        if rest == "embed.weight":
+            return "model.embed_tokens.weight" if stage == 0 else None
+        if rest == "head.weight":
+            return "lm_head.weight" if stage == self.model.num_dspark_layers - 1 else None
         if rest.startswith(("hc_head_fn", "hc_head_base", "hc_head_scale")):
             return f"model.{rest}"
 

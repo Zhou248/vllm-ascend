@@ -22,12 +22,12 @@ from vllm.distributed.pp_transport import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import AsyncModelRunnerOutput
-from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.utils import create_hccl_pg_options, enable_sp
 
 from vllm_ascend import envs
+from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.sawtooth.config import get_sawtooth_plan
 from vllm_ascend.sawtooth.protocol import SawtoothExecution, SawtoothRoundCompleted, SawtoothRoundSubmitted
+from vllm_ascend.utils import create_hccl_pg_options, enable_sp
 from vllm_ascend.worker.v2.saw_ced_carry import active_carry, negotiate_window, plan_carry, prefix_views
 from vllm_ascend.worker.v2.sawtooth_graph import stage_output_to_lease
 
@@ -284,6 +284,31 @@ class SawtoothTransport:
         self.schema = model.get_sawtooth_carry_schema
         self.ced_window = negotiate_window(model, self)
         rows = self.max_tokens
+        spec = self.config.speculative_config
+        if (
+            pcp_manager is not None
+            and pcp_manager.dcp_world_size == 1
+            and (spec is None or (spec.method == "dspark" and not spec.enable_adaptive_verification))
+        ):
+            # DualChunkSwap assigns at most 2*ceil(q/(2*P)) rows per
+            # prefill request locally. A verification can contribute every
+            # draft position plus its target row to the same PCP rank.
+            pcp = pcp_manager.pcp_world_size
+            per_request = max(2, 1 + spec.num_speculative_tokens) if spec is not None else 2
+            rows = min(rows, (rows + pcp - 1) // pcp + per_request * self.config.scheduler_config.max_num_seqs)
+            if spec is not None and spec.num_speculative_tokens == 3 and pcp > 1:
+                # Fixed DSpark-3, DCP=1. Each prefill adds at most
+                # (2P-1)/P rows above its fair share (two rounded chunks).
+                # A decode adds at most 4(P-1)/P on its owner. With sharding
+                # only ceil(d/P) of d decodes can belong to the same rank.
+                # The first owner adds at most 4(P-1) numerator units.
+                # Each additional owner needs P more requests, costing
+                # P(2P-1) >= 4(P-1) units of prefill slack.
+                n = self.config.scheduler_config.max_num_seqs
+                extra = 4 * (pcp - 1) * n
+                if getattr(pcp_manager, "shard_decode_requests", False):
+                    extra = max((2 * pcp - 1) * n, (2 * pcp - 1) * (n - 1) + 4 * (pcp - 1))
+                rows = min(rows, (self.max_tokens + extra + pcp - 1) // pcp)
         for slot in range(self.capacity):
             for round_id in range(self.plan.virtual_size):
                 group_id = round_id * self.size + self.rank

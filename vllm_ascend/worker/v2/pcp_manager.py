@@ -24,6 +24,7 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed import get_pp_group
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
@@ -32,6 +33,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import (
@@ -39,6 +41,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
+from vllm_ascend.worker.v2.fused_pcp_gather import fused_gather, warmup_fused_gather
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 if TYPE_CHECKING:
@@ -73,6 +76,9 @@ class AscendPCPAttentionContext:
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
         default_factory=dict, repr=False, compare=False
     )
+
+    # Exact CPU partition used for this step, in rank-local execution order.
+    replay_segments: list[list[RankSegment]] | None = field(default=None, repr=False, compare=False)
 
     def for_attention_group(self, attn_group: AttentionGroup) -> "AscendPCPAttentionContext":
         """Expose global tables in the same units as this Group's local table."""
@@ -135,6 +141,8 @@ class AscendPCPManager(PCPManager):
     _is_draft_prefill_sharded: bool = False
     # The batch restore_for_sampling handed to sampling and the speculator.
     _sampling_global_batch: InputBatch | None = None
+    retain_prefill_replay_segments = False
+    _replay_segments: list[list[RankSegment]] | None = None
     # Draft input buffers and row count overwritten by staged rank-local
     # draft prefill inputs; the rows are stashed in the _draft_*_stash buffers.
     _staged_draft_inputs: tuple[InputBuffers, int] | None = None
@@ -185,6 +193,13 @@ class AscendPCPManager(PCPManager):
             # _pad_hidden_restore_idx writes both scheduled and padding rows.
             self._hidden_restore_idx_buffer = torch.empty(max_num_tokens, dtype=torch.int64, device=device)
 
+        self._fused_pcp_gather_enabled = get_ascend_config().ascend_host_submit.fused_pcp_block_tables
+        self._prepared_global_gather = None
+        # Dummy graph capture deliberately follows the upstream path. Load the
+        # fused kernel separately, before real requests can shrink the batch.
+        if self._fused_pcp_gather_enabled:
+            warmup_fused_gather(device)
+
     def should_partition_profile(self, is_profile: bool) -> bool:
         # NPUModelRunner.profile_run already computes a rank-local budget
         # including replicated requests and graph padding. Do not shard it twice.
@@ -230,9 +245,28 @@ class AscendPCPManager(PCPManager):
         # size is shared by all drafts and says nothing about their aux rows.
         self._is_draft_prefill_sharded = isinstance(speculator, TargetDependentARSpeculator)
 
-    # TODO(vllm-project/vllm#69512): Remove the local classification and mask
-    # handoff once all supported versions use the same one-token rule for
-    # dispatch and partitioning with both sharded and replicated PCP decode.
+    # TODO(vllm-project/vllm#69512): Remove the local short-prefill
+    # classification, dispatch sizing, and PCP partitioning overrides
+    # once all supported vLLM versions provide equivalent behavior.
+    @staticmethod
+    def _cached_single_token_prefills(
+        is_prefilling: np.ndarray, num_new_tokens: np.ndarray, num_computed_prefill_tokens: np.ndarray
+    ) -> np.ndarray:
+        return is_prefilling & (num_new_tokens == 1) & (num_computed_prefill_tokens > 0)
+
+    def get_sawtooth_transport_extent(
+        self,
+        counts: np.ndarray,
+        prefilling: np.ndarray,
+        starts: np.ndarray,
+        draft_lengths: np.ndarray | None = None,
+    ) -> int:
+        """Size this command before runner binding, independent of the previous dispatch mask."""
+        if self.is_decode_sharded:
+            new_tokens = counts if draft_lengths is None else counts - draft_lengths
+            prefilling = prefilling & ~self._cached_single_token_prefills(prefilling, new_tokens, starts)
+        return super().get_num_tokens_for_dispatch(counts, prefilling)
+
     def prepare_pcp_batch_req_state(self, batch_state):
         """Run one-token prompt extensions with a computed prefix as PCP decode.
 
@@ -286,6 +320,26 @@ class AscendPCPManager(PCPManager):
         """Size dispatch from the same phase classification as partitioning."""
         effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
         return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
+
+    @property
+    def global_batch(self) -> AscendInputBatch:
+        """Return the scheduled batch retained before PCP partitioning."""
+        global_batch = self._global_batch
+        if not isinstance(global_batch, AscendInputBatch):
+            raise RuntimeError("PCP global batch is unavailable before partition_batch().")
+        return global_batch
+
+    @property
+    def global_slot_mappings(self) -> torch.Tensor:
+        """Writable padded slots of the current partition, in global token order."""
+        assert self._global_batch_slot_mappings is not None
+        assert self._global_batch is not None
+        return self._global_batch_slot_mappings[:, : self._global_batch.num_tokens_after_padding]
+
+    @property
+    def is_last_pp_rank(self) -> bool:
+        """Whether this PCP manager belongs to the last PP stage."""
+        return get_pp_group().is_last_rank
 
     @staticmethod
     def validate_config(
@@ -350,6 +404,12 @@ class AscendPCPManager(PCPManager):
     def _build_batch_layout(self, *args, **kwargs):
         segments, counts = super()._build_batch_layout(*args, **kwargs)
         self._segments_by_rank = segments
+        mask = kwargs.get("is_prefilling", args[2] if len(args) > 2 else None)
+        self._replay_segments = (
+            segments
+            if (self.retain_prefill_replay_segments and self.dcp_world_size == 1 and mask is not None and np.all(mask))
+            else None
+        )
         return segments, counts
 
     def partition_batch(
@@ -738,6 +798,57 @@ class AscendPCPManager(PCPManager):
             hidden_restore_idx=hidden_restore_idx,
         )
 
+    def prepare_attn(self, input_batch: AscendInputBatch):
+        self._prepared_global_gather = None
+        tables = self._block_tables
+        if tables is not None:
+            tables._ascend_dual_gather_owner = None
+        global_batch = self._global_batch
+        if (
+            not getattr(self, "_fused_pcp_gather_enabled", False)
+            or global_batch is None
+            or input_batch.is_dummy
+            or global_batch.is_dummy
+            or global_batch.has_prefill
+        ):
+            return super().prepare_attn(input_batch)
+        assert tables is not None
+        assert self._local_block_tables is not None
+        assert self._local_block_table_ptrs is not None
+        fused_gather(
+            global_idx=global_batch.idx_mapping,
+            local_idx=input_batch.idx_mapping,
+            src_ptrs=tables.block_table_ptrs,
+            global_out_ptrs=tables.input_block_table_ptrs,
+            local_out_ptrs=self._local_block_table_ptrs,
+            strides=tables.block_table_strides,
+            num_blocks=tables.num_blocks.gpu,
+            global_pad=global_batch.num_reqs_after_padding,
+            local_pad=input_batch.num_reqs_after_padding,
+        )
+        slot_mappings = self.prepare_slot_mappings()
+        # This is a one-use handoff within preparation, not a cross-step cache.
+        # Local stage managers share the global destination: another manager's
+        # preparation must invalidate this handoff even for the same batch.
+        token = object()
+        tables._ascend_dual_gather_owner = token
+        self._prepared_global_gather = (global_batch, input_batch, token)
+        return (
+            tuple(bt[: input_batch.num_reqs_after_padding] for bt in self._local_block_tables),
+            slot_mappings,
+        )
+
+    def _gather_global_block_tables(self, global_batch, local_batch):
+        prepared = getattr(self, "_prepared_global_gather", None)
+        self._prepared_global_gather = None
+        tables = self._block_tables
+        assert tables is not None
+        owner = getattr(tables, "_ascend_dual_gather_owner", None)
+        tables._ascend_dual_gather_owner = None
+        if prepared is not None and prepared[0] is global_batch and prepared[1] is local_batch and prepared[2] is owner:
+            return tuple(bt[: global_batch.num_reqs_after_padding] for bt in tables.input_block_tables)
+        return tables.gather_block_tables(global_batch.idx_mapping, global_batch.num_reqs_after_padding)
+
     def build_attention_context(
         self,
         input_batch: AscendInputBatch | None = None,
@@ -745,7 +856,10 @@ class AscendPCPManager(PCPManager):
         slot_mappings: torch.Tensor | None = None,
     ) -> AscendPCPAttentionContext:
         """Build PCP context for the current real, capture, or idle DP batch."""
-        if input_batch is not None and input_batch.is_dummy:
+        if input_batch is not None and input_batch.is_dummy and not getattr(input_batch, "is_cpp_profile", False):
+            self._prepared_global_gather = None
+            if self._block_tables is not None:
+                self._block_tables._ascend_dual_gather_owner = None
             # Both capture and runtime dummy batches bypass partition_batch().
             # Saved layout state may be absent or belong to a previous request.
             assert block_tables is not None
@@ -797,10 +911,8 @@ class AscendPCPManager(PCPManager):
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,
             local_token_indices=self._local_gather_idx[: local_batch.num_tokens],
-            global_block_tables=self._block_tables.gather_block_tables(
-                global_batch.idx_mapping,
-                global_batch.num_reqs_after_padding,
-            ),
+            replay_segments=self._replay_segments,
+            global_block_tables=self._gather_global_block_tables(global_batch, local_batch),
             global_slot_mappings=self._global_batch_slot_mappings[:, : global_batch.num_tokens_after_padding],
             hidden_restore_idx=hidden_restore_idx,
             padded_gather_idx=self._padded_gather_idx,

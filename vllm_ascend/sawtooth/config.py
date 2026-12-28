@@ -80,12 +80,14 @@ class SawtoothConfig:
                 max_live_batches=3,
                 enable_prefill_chunk_overlap=True,
                 enable_sas_metadata_reuse=True,
+                enable_prefill_pair_balance=True,
                 enable_decode_sas_metadata_reuse=True,
                 enable_round_slot_scheduling=True,
                 enable_native_decode_stagger=True,
                 enable_pd_cpu_prepare=True,
                 enable_spec_decode_submit_ahead=True,
                 enable_native_spec_async=True,
+                enable_spec_decode_pd_overlap=True,
             )
             raw = defaults | raw
         spec = getattr(vllm_config, "speculative_config", None)
@@ -223,10 +225,12 @@ def validate_sawtooth_capabilities(vllm_config: Any, platform_config: Any = None
     for field, label in (("data_parallel_size", "data parallelism"), ("decode_context_parallel_size", "DCP")):
         if getattr(parallel, field, 1) > 1:
             unsupported.append(label)
-    if getattr(parallel, "prefill_context_parallel_size", 1) > 1:
-        unsupported.append("PCP")
-    if config.enable_prefill_pair_balance or config.enable_spec_decode_pd_overlap:
-        unsupported.append("prefill pairing")
+    if getattr(parallel, "prefill_context_parallel_size", 1) > 1 and (
+        parallel.prefill_context_parallel_size not in (4, 8)
+        or parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 2
+    ):
+        unsupported.append("PCP outside PP2/PCP4-or-8/TP1")
     if getattr(parallel, "enable_dbo", False):
         unsupported.append("DBO")
     for field, label in (

@@ -575,6 +575,23 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
             )
             admission_trace.emit("scheduler.admission", admission)
         self._update_after_schedule(scheduler_output)
+    if (
+        self._balance_plain_decode
+        and self.sawtooth_defer_dependent_decode
+        and (not defer_prefills)
+        and (not preempted_reqs)
+        and (not self.waiting)
+        and (not self._inflight_prefills)
+        and scheduler_output.sawtooth_request_steps
+        and any(
+            (
+                step.token_start < self._sawtooth_prefill_end(self.requests[rid])
+                for rid, step in scheduler_output.sawtooth_request_steps.items()
+            )
+        )
+    ):
+        # Plan the first D microbatch without mutating live requests.
+        self._pd_next = self._sawtooth_pd_handoff(self.current_step + 1)
     return scheduler_output
 
 

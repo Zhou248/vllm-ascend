@@ -812,6 +812,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.kv_cache_spec = kv_cache_spec
         self.metadata_cls = metadata_cls if metadata_cls is not None else AscendDSAMetadata
         self.vllm_config = vllm_config
+        self._fused_rope_gather = get_ascend_config().ascend_host_submit.fused_rope_gather
         self.model_config = vllm_config.model_config
         # Declarative JIT warmup for the fused Q-RMS kernel (upstream-style
         # registry window is held open by the model runner while builders are
@@ -1046,6 +1047,27 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             self.seq_lens = self.common_ratio_to_sas_metadata["seq_lens"]
 
+        shared_sas = kwargs.get("sawtooth_sas_cache", self.common_ratio_to_sas_metadata.get("sawtooth_sas_cache"))
+        seq_lens_cpu = common_attn_metadata.seq_lens_cpu
+        decode_signature = getattr(shared_sas, "decode_signature", None)
+        reuse_decode = decode_signature is not None and self.num_prefills == 0 and self.speculative_config is None
+        self.common_ratio_to_sas_metadata["sawtooth_sas_decode"] = reuse_decode
+        if (
+            shared_sas is not None
+            and seq_lens_cpu is not None
+            and (reuse_decode or (not full_graph_mode and self.num_decodes == 0))
+        ):
+            # CPU lengths are already computed by input preparation. Their values,
+            # not mutable tensor addresses, identify global versus PCP-local work.
+            signature = (
+                tuple(common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].tolist()),
+                tuple(seq_lens_cpu[:num_reqs].tolist()),
+            )
+            if reuse_decode:
+                signature = ("decode", decode_signature, signature)
+            self.common_ratio_to_sas_metadata["sawtooth_sas_scope"] = (shared_sas, signature)
+        else:
+            self.common_ratio_to_sas_metadata.pop("sawtooth_sas_scope", None)
         self.block_table = common_attn_metadata.block_table_tensor[:num_reqs]
         request_builder = (
             type(self).build_req_metadata
@@ -1347,7 +1369,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         assert self.num_actual_tokens is not None
         num_reqs = common.num_reqs
         actual_reqs = num_reqs if num_actual_reqs is None else min(num_actual_reqs, num_reqs)
-        self.block_table[actual_reqs:num_reqs].zero_()
+        if actual_reqs < num_reqs:
+            self.block_table[actual_reqs:num_reqs].zero_()
         self._device_metadata_tasks = ()
         return AscendDSAReqMetadata(
             block_table=self.block_table[:num_reqs],
@@ -1405,6 +1428,15 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             cos, sin = get_cos_and_sin_dsa(
                 positions.long(),
                 use_cache=can_use_rope_cache and self.num_prefills == 0 and not is_dspark,
+                use_fused_gather=(
+                    HAS_TRITON
+                    and self._fused_rope_gather
+                    and full_graph_mode
+                    and cache.get("sawtooth_sas_decode", False)
+                    and self.num_prefills == 0
+                    and self.speculative_config is None
+                    and not self._device_metadata_enabled
+                ),
             )
             if (
                 is_dspark
