@@ -116,10 +116,19 @@ def _execute_round(
     if self.dp_size != 1 or self.dcp_size > 1 or self.ubatch_runner is not None:
         raise RuntimeError("Virtual pipeline rounds require DP1 without DCP or DBO")
     skip_compiled = self.is_encoder_decoder and bool(scheduler_output.scheduled_encoder_inputs)
+    split_graph_size = getattr(scheduler_output, "sawtooth_decode_graph_size", 0)
+    if split_graph_size and (
+        is_profile
+        or uniform_tok_count != 1
+        or (batch_req_state is None)
+        or batch_req_state.has_prefill
+        or (num_reqs > split_graph_size)
+    ):
+        raise RuntimeError("Invalid padded decode split graph dispatch")
     batch_desc, dp_sync_state = upstream.dispatch_cg_and_sync_dp(
         self.cudagraph_manager,
-        num_reqs,
-        num_toks,
+        split_graph_size or num_reqs,
+        split_graph_size or num_toks,
         uniform_tok_count,
         self.dp_size,
         self.dp_rank,
@@ -131,6 +140,12 @@ def _execute_round(
         uniform_decode=uniform_tok_count == self.decode_query_len,
         allow_skip_drafts=scheduler_output.skip_drafts,
     )
+    if split_graph_size and (
+        batch_desc.cg_mode != upstream.CUDAGraphMode.FULL
+        or batch_desc.num_tokens != split_graph_size
+        or batch_desc.num_reqs != split_graph_size
+    ):
+        raise RuntimeError("Padded decode split requires its exact captured graph")
     if batch_desc.num_tokens == 0:
         empty_output = self.kv_connector.no_forward(scheduler_output)
         return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
@@ -251,6 +266,8 @@ def _execute_round(
 @wraps(_execute)
 def execute_model(self, scheduler_output, *args, **kwargs):
     if not getattr(self, "_sawtooth_skip_lifecycle", False):
+        if getattr(scheduler_output, "sawtooth_decode_graph_size", 0):
+            raise RuntimeError("Invalid padded decode split graph dispatch")
         return _execute(self, scheduler_output, *args, **kwargs)
     if not getattr(self, "_sawtooth_active", False):
         raise RuntimeError("Missing active virtual round")

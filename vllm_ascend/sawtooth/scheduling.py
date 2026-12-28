@@ -44,6 +44,8 @@ class SawtoothSchedulerOutput(output.SchedulerOutput):
     # Admission-time snapshot: at least one true V2 decode row, even if mixed
     # with prefill. Virtual rounds must not recompute it from live request state.
     sawtooth_has_decode: bool = False
+    # Graph capacity only; padding rows never enter scheduler request state.
+    sawtooth_decode_graph_size: int = 0
     # Immutable request order/counts/offsets. Worker indices remain worker-local.
     sawtooth_cpu_input_plan: (
         tuple[tuple[str, ...], tuple[int, ...], tuple[int, ...], tuple[int, tuple[int, ...]]] | None

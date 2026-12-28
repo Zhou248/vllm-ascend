@@ -28,3 +28,11 @@ An index equal to a group end belongs to the following group. Each edge
 carries the auxiliary states already captured, in global order. For example,
 layers 37, 38 and 39 all fall in G3 for boundaries 0, 10, 20, 32, 40.
 The draft graph setting follows the speculative configuration.
+
+## Decode graph sizes
+
+Decode admission uses captured request capacities and the verification width.
+Padding never creates scheduler requests or advances an extra token. A padded
+single-batch split is mutually exclusive with native staggering and requires
+non-speculative decode. Mixed batches, unsupported shapes and requests with
+pending dependencies remain subject to normal eligibility and KV checks.

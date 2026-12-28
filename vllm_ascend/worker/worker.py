@@ -33,7 +33,6 @@ from unittest.mock import patch
 import torch
 import torch.distributed
 import torch_npu
-import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
@@ -75,6 +74,10 @@ from vllm.v1.worker.startup_plan import (
 )
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
+
+import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
+import vllm_ascend.envs as envs_ascend
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
@@ -114,6 +117,8 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.sawtooth.config import is_sawtooth_enabled
+from vllm_ascend.sawtooth.protocol import SawtoothRoundSubmitted
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -126,11 +131,6 @@ from vllm_ascend.utils import (
     speculator_uses_target_hidden_states,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
-
-import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
-from vllm_ascend.sawtooth.config import is_sawtooth_enabled
-from vllm_ascend.sawtooth.protocol import SawtoothRoundSubmitted
 
 if TYPE_CHECKING:
     from vllm.distributed.pp_transport import PPTransport
@@ -420,9 +420,8 @@ class NPUWorker(GPUWorker):
             yield from config.static_forward_context.values()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
-
         from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+        from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
 
         # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
         # weights are unaffected and only weight-bearing wakes reject NZ.
@@ -711,6 +710,7 @@ class NPUWorker(GPUWorker):
     def _make_model_runner(self):
         if self.vllm_config.is_mm_encoder_only:
             from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
+
             from vllm_ascend.worker.v2.utils import torch_cuda_wrapper
 
             with torch_cuda_wrapper():
@@ -904,6 +904,7 @@ class NPUWorker(GPUWorker):
                     f"/tokens_{scheduler_output.total_num_scheduled_tokens}"
                     f"/decode_{int(scheduler_output.sawtooth_has_decode)}"
                     f"/long_{sum(v > 4 for v in scheduler_output.num_scheduled_tokens.values())}"
+                    f"/tier_{scheduler_output.sawtooth_decode_graph_size}"
                     f"/slot_{execution.slot_id}"
                 )
             with annotation:
@@ -1309,6 +1310,7 @@ class NPUWorker(GPUWorker):
     def get_kv_cache_layer_configs(self):
         """Return native declarations to Core after Ascend profiles the layouts."""
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+
         from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
         configs = super().get_kv_cache_layer_configs()

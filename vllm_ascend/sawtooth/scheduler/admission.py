@@ -6,11 +6,12 @@ from vllm_ascend.sawtooth.config import SawtoothConfig
 from vllm_ascend.sawtooth.protocol import SawtoothRequestLedger
 from vllm_ascend.sawtooth.trace import admission_snapshot, get_sawtooth_schedule_trace
 
+from .decode import Decode
 from .eligibility import Eligibility
 from .prefill import Prefill
 
 
-class SawtoothAdmission(Eligibility, Prefill):
+class SawtoothAdmission(Eligibility, Prefill, Decode):
     """Mixin over the upstream scheduler. Do not copy or shadow its live queues."""
 
     def _init_sawtooth(self, vllm_config):
@@ -49,14 +50,44 @@ class SawtoothAdmission(Eligibility, Prefill):
             and not speculative_config.enable_adaptive_verification
             and not speculative_config.num_speculative_tokens_per_batch_size
         )
-        self.pcp_world_size = getattr(self.parallel_config, "prefill_context_parallel_size", 1)
+        config = SawtoothConfig.from_vllm_config(vllm_config)
+        parallel = self.parallel_config
+        # main keeps PCP topology in ParallelConfig, not the KV manager.
+        self.pcp_world_size = getattr(parallel, "prefill_context_parallel_size", 1)
+        balance = (
+            self.sawtooth_native_decode_stagger
+            and parallel.pipeline_parallel_size == 2
+            and parallel.data_parallel_size == 1
+            and self.pcp_world_size > 1
+            and config.enable_round_slot_scheduling
+        )
+        self._balance_plain_decode = balance and speculative_config is None
+        self._phase_measured_cost = (
+            config.enabled
+            and self.sawtooth_spec_prefill_supported
+            and getattr(getattr(vllm_config.model_config, "hf_text_config", None), "num_hidden_layers", None) == 40
+            and config.layer_boundaries == (0, 10, 20, 32, 40)
+        )
+        self._decode_graph_caps = ()
+        if not balance or not parallel.pcp_shard_decode_requests or vllm_config.model_config.enforce_eager:
+            return
+        if self._balance_plain_decode:
+            sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            # One query row per request, decoded on one PCP owner.
+            self._decode_graph_caps = tuple(
+                sorted({min(rows * self.pcp_world_size, self.max_num_running_reqs) for rows in sizes if rows > 0})
+            )
+        elif self.sawtooth_spec_prefill_supported:
+            self._decode_graph_caps = self._spec_decode_graph_caps(vllm_config)
 
     def _sawtooth_admission(self, defer_prefills, token_budget, input_budget):
         defer_prefills = defer_prefills or self.sawtooth_spec_decode_only
-        request_cap = self.max_num_running_reqs
+        request_cap = self._sawtooth_request_cap(defer_prefills)
         pair_budget = None
         spec_d_only = False
         pd_hold = None
+        if self._balance_plain_decode and getattr(self, "decode_stagger", 1) == 2 and not defer_prefills:
+            request_cap = self._plain_decode_pair_cap(request_cap, min(token_budget, input_budget))
         admission_trace = get_sawtooth_schedule_trace()
         admission = None
         if self.sawtooth_enabled and admission_trace.enabled:

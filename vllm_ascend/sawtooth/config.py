@@ -26,6 +26,7 @@ class SawtoothConfig:
     enable_prefill_pair_balance: bool = False
     enable_decode_sas_metadata_reuse: bool = False
     enable_round_slot_scheduling: bool = False
+    enable_single_decode_pad_split: bool = False
     enable_native_decode_stagger: bool = False
     enable_pd_cpu_prepare: bool = False
     enable_spec_decode_submit_ahead: bool = False
@@ -49,6 +50,8 @@ class SawtoothConfig:
             or self.enable_spec_decode_two_cohorts
         ):
             raise ValueError("Native spec async needs stagger, round slots and versioned chunk overlap; no cohort cap")
+        if self.enable_single_decode_pad_split and self.enable_native_decode_stagger:
+            raise ValueError("Choose pad split or native stagger, not both")
         if type(self.virtual_size) is not int or self.virtual_size < 1:
             raise ValueError("virtual_size must be positive")
         if self.max_live_batches is not None and (type(self.max_live_batches) is not int or self.max_live_batches < 1):
