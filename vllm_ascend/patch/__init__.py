@@ -1383,3 +1383,13 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** Files: platform/patch_sawtooth*.py and worker/patch_sawtooth*.py **
+# Targets: VllmConfig, EngineCore, Scheduler, KV planning, WorkerProc,
+# MultiprocExecutor, PPHandler, GPUModelRunner and Qwen model classes.
+# Why: virtual stages revisit physical workers before a logical batch retires.
+# How: extend admission, per-rank acknowledgement and off-rank layer ownership.
+# Use stock scheduling and execution for ordinary batches.
+# Related PR: no upstream integration points for virtual pipeline rounds yet.
+# Future Plan: replace loop overrides once vLLM exposes admission, settlement
+# and split model-execution hooks.

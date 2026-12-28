@@ -119,3 +119,12 @@ import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F4
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
+
+
+from vllm_ascend.sawtooth.compat import supports_layered_pp
+
+if supports_layered_pp():
+    import vllm_ascend.patch.platform.patch_sawtooth  # noqa: F401,E402
+    import vllm_ascend.patch.platform.patch_sawtooth_kv  # noqa: F401,E402
+    import vllm_ascend.patch.platform.patch_sawtooth_rpc  # noqa: F401,E402
+    import vllm_ascend.patch.platform.patch_sawtooth_scheduler  # noqa: F401,E402

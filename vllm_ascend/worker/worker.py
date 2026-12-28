@@ -33,6 +33,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed
 import torch_npu
+import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 from torch_npu.op_plugin.atb._atb_ops import _register_atb_extensions
 from torch_npu.profiler import dynamic_profile as dp
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
@@ -74,10 +75,6 @@ from vllm.v1.worker.startup_plan import (
 )
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
-
-import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
-import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
@@ -129,6 +126,11 @@ from vllm_ascend.utils import (
     speculator_uses_target_hidden_states,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
+
+import vllm_ascend.envs as envs_ascend
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.sawtooth.config import is_sawtooth_enabled
+from vllm_ascend.sawtooth.protocol import SawtoothRoundSubmitted
 
 if TYPE_CHECKING:
     from vllm.distributed.pp_transport import PPTransport
@@ -297,6 +299,7 @@ class NPUWorker(GPUWorker):
 
         self._static_kernel_runtime_initialized = False
         self._kvpp_cache_allocation_plan: KVPPPhysicalCachePlan | None = None
+        self._sawtooth_transport = None
 
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
@@ -417,8 +420,9 @@ class NPUWorker(GPUWorker):
             yield from config.static_forward_context.values()
 
     def wake_up(self, tags: list[str] | None = None) -> None:
-        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
         from vllm_ascend.worker.v2.utils import MXFPVScaleBlockZeroer
+
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
         # Weights stay resident across a KV-only release/wake, so FRACTAL_NZ
         # weights are unaffected and only weight-bearing wakes reject NZ.
@@ -507,6 +511,8 @@ class NPUWorker(GPUWorker):
                 close_engram()
             except Exception as exc:
                 engram_error = exc
+        if transport := getattr(self, "_sawtooth_transport", None):
+            transport.close()
         state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
         if isinstance(state, AscendEplbState):
             state.close()
@@ -697,10 +703,14 @@ class NPUWorker(GPUWorker):
 
         self._init_workspace_and_model_runner()
 
+        if is_sawtooth_enabled(self.vllm_config):
+            from vllm_ascend.worker.v2.sawtooth_transport import SawtoothTransport
+
+            self._sawtooth_transport = SawtoothTransport(self.vllm_config, self.device)
+
     def _make_model_runner(self):
         if self.vllm_config.is_mm_encoder_only:
             from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
-
             from vllm_ascend.worker.v2.utils import torch_cuda_wrapper
 
             with torch_cuda_wrapper():
@@ -871,11 +881,33 @@ class NPUWorker(GPUWorker):
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
-    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput | SawtoothRoundSubmitted | None:
         self.log_memory_stats()
         # enable msMonitor to monitor the performance of vllm-ascend
         if get_ascend_config().msmonitor_use_daemon:
             dp.step()
+
+        if getattr(scheduler_output, "sawtooth_execution", None) is not None:
+            if self._sawtooth_transport is None:
+                raise RuntimeError("Sawtooth command received without an initialized transport")
+            if self.profiler is not None:
+                self.profiler.step()
+            # The ordinary PP path's previous-send fence can deadlock against
+            # a wrap receive which has not yet been posted. Bypass it entirely.
+            annotation = nullcontext()
+            if self.profiler is not None and self.profiler.is_running:
+                execution = scheduler_output.sawtooth_execution
+                group = execution.round_id * get_pp_group().world_size + get_pp_group().rank_in_group
+                annotation = torch.profiler.record_function(
+                    f"sawtooth/batch_{execution.batch_id}/group_{group}/command_{execution.command_seq}"
+                    f"/rows_{len(scheduler_output.num_scheduled_tokens)}"
+                    f"/tokens_{scheduler_output.total_num_scheduled_tokens}"
+                    f"/decode_{int(scheduler_output.sawtooth_has_decode)}"
+                    f"/long_{sum(v > 4 for v in scheduler_output.num_scheduled_tokens.values())}"
+                    f"/slot_{execution.slot_id}"
+                )
+            with annotation:
+                return self._sawtooth_transport.execute_round(scheduler_output, self.model_runner)
 
         if self._pp_transport is not None:
             self._pp_transport.wait_sends()
@@ -908,7 +940,16 @@ class NPUWorker(GPUWorker):
     @torch.inference_mode()
     @fault_barrier_wrapper
     def sample_tokens(self, grammar_output: "GrammarOutput") -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        output = self.model_runner.sample_tokens(grammar_output)
+        annotation = nullcontext()
+        if self._sawtooth_transport is not None and self.profiler is not None and self.profiler.is_running:
+            batch_id = self.model_runner.pp_handler.batch_id
+            annotation = torch.profiler.record_function(f"sawtooth/sample/batch_{batch_id}")
+        with annotation:
+            output = self.model_runner.sample_tokens(grammar_output)
+            if self._sawtooth_transport is not None:
+                from vllm_ascend.worker.v2.sawtooth_execution import complete_sample
+
+                complete_sample(self.model_runner)
         # Only the async (MRV2) path returns an AsyncOutput; re-class it so
         # get_output is guarded by the fault barrier.
         if self.parallel_config.enable_fault_tolerance and isinstance(output, AsyncOutput):
@@ -965,6 +1006,10 @@ class NPUWorker(GPUWorker):
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
+        if self._sawtooth_transport is not None:
+            self._sawtooth_transport.initialize_buffers(
+                self.model_runner.model, getattr(self.model_runner, "pcp_manager", None)
+            )
 
         if self.worker_sentinel is not None:
             self.worker_sentinel.init_num_local_experts()
@@ -1264,7 +1309,6 @@ class NPUWorker(GPUWorker):
     def get_kv_cache_layer_configs(self):
         """Return native declarations to Core after Ascend profiles the layouts."""
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-
         from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
         configs = super().get_kv_cache_layer_configs()
