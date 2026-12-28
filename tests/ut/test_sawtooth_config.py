@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.sawtooth import get_sawtooth_plan, validate_sawtooth_capabilities
+from vllm_ascend.sawtooth.config import get_sawtooth_plan, validate_sawtooth_capabilities
 from vllm.engine.arg_utils import EngineArgs
 
 from vllm_ascend.ascend_config import KVPPConfig, clear_ascend_config, init_ascend_config

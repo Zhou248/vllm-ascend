@@ -6,7 +6,7 @@ from types import SimpleNamespace as N
 import pytest
 import torch
 from vllm.sequence import IntermediateTensors
-from vllm.v1.worker.gpu.sawtooth import copy_stage_inputs
+from vllm_ascend.sawtooth.pp_handler import copy_stage_inputs
 
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers as Layer
 from vllm_ascend.worker.v2 import saw_ced_carry as ced

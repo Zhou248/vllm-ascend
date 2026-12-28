@@ -40,7 +40,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
-from vllm.v1.sawtooth_prepare import get_cpu_input_plan
+from vllm_ascend.sawtooth.input_plan import get_cpu_input_plan
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -421,7 +421,7 @@ class NPUModelRunner(GPUModelRunner):
 
         expert_offload.initialize(self)
 
-        from vllm.distributed.sawtooth import is_sawtooth_enabled
+        from vllm_ascend.sawtooth.config import is_sawtooth_enabled
 
         if is_sawtooth_enabled(self.vllm_config):
             from vllm_ascend.worker.v2.sawtooth_runtime import create_profile_runtime
@@ -850,7 +850,7 @@ class NPUModelRunner(GPUModelRunner):
     ):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
-        from vllm.distributed.sawtooth import is_sawtooth_enabled
+        from vllm_ascend.sawtooth.config import is_sawtooth_enabled
 
         if is_sawtooth_enabled(self.vllm_config) and not getattr(self, "_sawtooth_active", False):
             from vllm_ascend.worker.v2.sawtooth_execution import execute_dummy, execute_empty
@@ -1906,7 +1906,7 @@ def graph_manager_wrapper(model_runner):
         decode_query_lens: Mapping[int, int] | None = None,
     ):
         assert decode_query_lens is not None
-        from vllm.distributed.sawtooth import is_sawtooth_enabled
+        from vllm_ascend.sawtooth.config import is_sawtooth_enabled
 
         if is_sawtooth_enabled(vllm_config):
             from vllm_ascend.worker.v2.sawtooth_runtime import SawtoothRunnerRuntime

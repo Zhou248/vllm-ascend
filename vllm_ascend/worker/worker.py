@@ -51,7 +51,7 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group, get_world_group
-from vllm.distributed.sawtooth import is_sawtooth_enabled
+from vllm_ascend.sawtooth.config import is_sawtooth_enabled
 from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -69,7 +69,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
-from vllm.v1.sawtooth import SawtoothRoundSubmitted
+from vllm_ascend.sawtooth.protocol import SawtoothRoundSubmitted
 from vllm.v1.utils import report_usage_stats
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.async_utils import AsyncOutput

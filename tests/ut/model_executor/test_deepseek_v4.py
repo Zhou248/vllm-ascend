@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
-from vllm.distributed.sawtooth import SawtoothConfig, StagePlan
+from vllm_ascend.sawtooth.config import SawtoothConfig, StagePlan
 
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4
 

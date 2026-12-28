@@ -86,7 +86,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self._init_dcp()
 
     def capture(self) -> None:
-        from vllm.distributed.sawtooth import SawtoothConfig
+        from vllm_ascend.sawtooth.config import SawtoothConfig
 
         saw = SawtoothConfig.from_vllm_config(self.vllm_config)
         if saw.enable_dspark_draft_graph:

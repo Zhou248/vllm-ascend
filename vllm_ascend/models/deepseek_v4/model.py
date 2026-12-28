@@ -50,7 +50,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.distributed.sawtooth import StageSpec, get_sawtooth_plan
+from vllm_ascend.sawtooth.config import StageSpec, get_sawtooth_plan
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
@@ -77,7 +77,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsLoRA,
     SupportsPP,
 )
-from vllm.model_executor.models.sawtooth import SawtoothModelMixin
+from vllm_ascend.sawtooth.model import SawtoothModelMixin
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
     WeightsMapper,
@@ -895,7 +895,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             config.num_hidden_layers,
             make_decoder_layer,
             prefix=f"{prefix}.layers",
-            sawtooth_plan=self.sawtooth_plan,
+            **({"sawtooth_plan": self.sawtooth_plan} if self.sawtooth_plan is not None else {}),
         )
         # Decoder layers run in order, so their OTP collectives can reuse the
         # same address-stable scratch storage during profiling and graph replay.

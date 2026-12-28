@@ -597,7 +597,7 @@ def test_replay_preserves_pp_states_and_full_source_writes(runtime, monkeypatch,
 
 
 def test_sawtooth_v41_revisits_ranks_without_reexecuting_layers(monkeypatch):
-    from vllm.distributed.sawtooth import StageSpec
+    from vllm_ascend.sawtooth.config import StageSpec
 
     embedding = torch.nn.Embedding(8, 4, dtype=torch.bfloat16)
     ids, positions = torch.tensor([2, 5, 1]), torch.arange(3)
@@ -635,7 +635,7 @@ def test_sawtooth_v41_revisits_ranks_without_reexecuting_layers(monkeypatch):
 
 @pytest.mark.parametrize("lengths", [(8, 8, 12, 12), (6, 12, 14, 8), (5, 7, 7, 21), (10, 11, 9, 10), (10, 10, 10, 10)])
 def test_sawtooth_tail_replay_preserves_source_and_row_identity(runtime, monkeypatch, lengths):
-    from vllm.distributed.sawtooth import StageSpec
+    from vllm_ascend.sawtooth.config import StageSpec
 
     config = _config()
     config.hidden_size, config.sliding_window = 4, 2

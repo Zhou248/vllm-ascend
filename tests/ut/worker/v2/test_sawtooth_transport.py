@@ -9,10 +9,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import SpeculativeConfig, VllmConfig
-from vllm.distributed.sawtooth import SawtoothConfig, StagePlan
+from vllm_ascend.sawtooth.config import SawtoothConfig, StagePlan
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import AsyncModelRunnerOutput
-from vllm.v1.sawtooth import SawtoothExecution
+from vllm_ascend.sawtooth.protocol import SawtoothExecution
 
 from vllm_ascend.worker.v2 import sawtooth_transport
 from vllm_ascend.worker.v2.sawtooth_transport import RoundLedger, SawtoothTransport

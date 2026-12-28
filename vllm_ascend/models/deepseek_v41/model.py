@@ -30,8 +30,8 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.distributed.sawtooth import get_sawtooth_plan
-from vllm.model_executor.models.sawtooth import SawtoothModelMixin
+from vllm_ascend.sawtooth.config import get_sawtooth_plan
+from vllm_ascend.sawtooth.model import SawtoothModelMixin
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
@@ -1275,7 +1275,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 vllm_config, prefix, config=config, topk_indices_buffer=topk_indices_buffer
             ),
             prefix=f"{prefix}.layers",
-            sawtooth_plan=self.sawtooth_plan,
+            **({"sawtooth_plan": self.sawtooth_plan} if self.sawtooth_plan is not None else {}),
         )
         self.has_engram = self.has_engram and bool(self.local_engram_layer_ids)
         self._oproj_buffer_pool = OProjBufferPool()

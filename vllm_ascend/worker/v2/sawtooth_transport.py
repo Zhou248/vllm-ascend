@@ -15,10 +15,10 @@ from vllm_ascend.worker.v2.saw_ced_carry import active_carry, negotiate_window, 
 import numpy as np
 import torch
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
-from vllm.distributed.sawtooth import get_sawtooth_plan
+from vllm_ascend.sawtooth.config import get_sawtooth_plan
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import AsyncModelRunnerOutput
-from vllm.v1.sawtooth import SawtoothExecution, SawtoothRoundCompleted, SawtoothRoundSubmitted
+from vllm_ascend.sawtooth.protocol import SawtoothExecution, SawtoothRoundCompleted, SawtoothRoundSubmitted
 
 from vllm_ascend import envs
 from vllm_ascend.distributed.utils import all_gather_async
@@ -130,7 +130,7 @@ def pcp_transport_num_tokens(output, runner):
         # order-independent. For mixed widths follow the runner's stable order.
         sizes = output.num_scheduled_tokens
         if min(sizes.values()) != max(sizes.values()):
-            from vllm.v1.sawtooth_prepare import get_cpu_input_plan
+            from vllm_ascend.sawtooth.input_plan import get_cpu_input_plan
             from vllm.v1.worker.gpu.model_runner import sort_batch_req_ids
 
             plan = get_cpu_input_plan(output, runner.decode_query_len)

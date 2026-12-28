@@ -2127,7 +2127,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "batch_job_sched_config",
     }
     kwargs = {k: v for k, v in additional_config.items() if k not in _NON_USER_INPUT_KEYS}
-    from vllm.distributed.sawtooth import is_sawtooth_enabled
+    from vllm_ascend.sawtooth.config import is_sawtooth_enabled
 
     if is_sawtooth_enabled(vllm_config):
         # Scoped to Sawtooth: native defaults and compilation mode are unchanged.
@@ -2166,13 +2166,23 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.quantized_all_reduce_config._validate_preconditions(vllm_config)
     # Validate the upstream execution contract during platform configuration,
     # before workers allocate model weights or initialize collectives.
-    from vllm.distributed.sawtooth import (
+    from vllm_ascend.sawtooth.config import (
         get_sawtooth_plan,
         is_sawtooth_enabled,
         validate_sawtooth_capabilities,
     )
 
     if is_sawtooth_enabled(vllm_config):
+        # Fail before model allocation if PYTHONPATH resolved a stock or legacy scheduler.
+        from pathlib import Path
+
+        import vllm
+
+        if not (Path(vllm.__file__).resolve().parents[1] / "ascend-sawtooth.json").is_file():
+            raise RuntimeError(
+                "Sawtooth PP requires the private runtime from tools/sawtooth/prepare.py. "
+                "Put that directory first on PYTHONPATH in the parent and all workers."
+            )
         get_sawtooth_plan(vllm_config, vllm_config.model_config.get_total_num_hidden_layers())
         validate_sawtooth_capabilities(vllm_config, new_config)
     new_config.rl_config.apply(new_config)

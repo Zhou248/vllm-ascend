@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
-from vllm.v1.sawtooth import SawtoothExecution, SawtoothRequestStep
-from vllm.v1.worker.gpu.sawtooth import KeyedPPHandler
+from vllm_ascend.sawtooth.protocol import SawtoothExecution, SawtoothRequestStep
+from vllm_ascend.sawtooth.pp_handler import KeyedPPHandler
 
 from vllm_ascend.host_submit_config import HostSubmitConfig
 from vllm_ascend.worker.v2.sawtooth_execution import _admit, execute_empty, execute_round

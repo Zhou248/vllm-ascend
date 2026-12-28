@@ -5,7 +5,7 @@
 import torch
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
-from vllm.v1.worker.gpu.sawtooth import KeyedPPHandler
+from vllm_ascend.sawtooth.pp_handler import KeyedPPHandler
 
 from vllm_ascend.worker.v2.sawtooth_metadata import SawtoothSASCache
 
