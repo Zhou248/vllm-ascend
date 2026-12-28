@@ -1446,10 +1446,12 @@
 #       initialization, including when dummy_weight_value is also set.
 #
 
-# ** File: sawtooth/patch_sawtooth.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. v0.34.0 targets listed in sawtooth/v034/sources.json
-#   Why: scheduler and RPC identities must be bound before CLI and spawn imports.
-#   How: opt-in import-time adapters, checked again at platform and worker init.
-#   Related PR: local experimental interleaving, not yet upstream.
-#   Future Plan: remove adapters as upstream exposes admission/round hooks.
+# ** Files: platform/patch_sawtooth*.py and worker/patch_sawtooth*.py **
+# Targets: VllmConfig, EngineCore, Scheduler, KV planning, WorkerProc,
+# MultiprocExecutor, PPHandler, GPUModelRunner and Qwen model classes.
+# Why: virtual stages revisit physical workers before a logical batch retires.
+# How: extend admission, per-rank acknowledgement and off-rank layer ownership.
+# Use stock scheduling and execution for ordinary batches.
+# Related PR: no upstream integration points for virtual pipeline rounds yet.
+# Future Plan: replace loop overrides once vLLM exposes admission, settlement
+# and split model-execution hooks.

@@ -11,7 +11,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from vllm.v1.kv_cache_interface import SlidingWindowSpec
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -68,7 +67,6 @@ def result(output, sample=True):
     ids = list(output.num_scheduled_tokens)
     return ModelRunnerOutput(
         req_ids=ids,
-
         sampled_token_ids=[[7] if sample else [] for _ in ids],
         logprobs=None,
         prompt_logprobs_dict={},
@@ -103,9 +101,7 @@ def test_budget_admission_recognizes_completed_waiter(kind, ready, monkeypatch):
     sched.sawtooth_available_batches = 2
     if kind == "grammar":
         prefill.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
-        prefill.structured_output_request = SimpleNamespace(
-            grammar=object() if ready else None
-        )
+        prefill.structured_output_request = SimpleNamespace(grammar=object() if ready else None)
     else:
         prefill.status = RequestStatus.WAITING_FOR_REMOTE_KVS
         if ready:
@@ -113,9 +109,7 @@ def test_budget_admission_recognizes_completed_waiter(kind, ready, monkeypatch):
         # Isolate remote transfer bookkeeping; real admission still promotes
         # status and allocates the local KV through the normal scheduler loop.
         monkeypatch.setattr(
-            sched,
-            "_update_waiting_for_remote_kv",
-            lambda req: sched.finished_recving_kv_req_ids.remove(req.request_id),
+            sched, "_update_waiting_for_remote_kv", lambda req: sched.finished_recving_kv_req_ids.remove(req.request_id)
         )
     status = prefill.status
     finished = set(sched.finished_recving_kv_req_ids)
@@ -152,11 +146,7 @@ def test_budget_admission_uses_remainder_for_prefill_after_ready_decodes():
     sched.sawtooth_available_batches = 3
     sched.max_num_scheduled_tokens = 5
     output = sched.schedule()
-    assert output.num_scheduled_tokens == {
-        a.request_id: 1,
-        b.request_id: 1,
-        prefill.request_id: 3,
-    }
+    assert output.num_scheduled_tokens == {a.request_id: 1, b.request_id: 1, prefill.request_id: 3}
 
 
 def test_admission_trace_exposes_ready_mixed_selection(tmp_path, monkeypatch):
@@ -189,9 +179,7 @@ def test_admission_trace_exposes_ready_mixed_selection(tmp_path, monkeypatch):
     assert row["selected_kinds"] == {decode.request_id: "D", prefill.request_id: "P"}
 
 
-def test_admission_trace_snapshots_dependency_before_scheduling(
-    tmp_path, monkeypatch, refill_boundary
-):
+def test_admission_trace_snapshots_dependency_before_scheduling(tmp_path, monkeypatch, refill_boundary):
     import vllm_ascend.sawtooth.trace as tracing
 
     trace_dir = tmp_path / "dependency"
@@ -211,9 +199,7 @@ def test_admission_trace_snapshots_dependency_before_scheduling(
     assert row["selected_kinds"] == {fresh.request_id: "P"}
 
 
-def test_admission_trace_identifies_request_cap_with_spare_token_budget(
-    tmp_path, monkeypatch
-):
+def test_admission_trace_identifies_request_cap_with_spare_token_budget(tmp_path, monkeypatch):
     import vllm_ascend.sawtooth.trace as tracing
 
     trace_dir = tmp_path / "cap"
@@ -303,11 +289,7 @@ def test_abort_keeps_kv_and_request_identity_until_terminal():
     (request,) = create_requests(1, num_tokens=32)
     sched.add_request(request)
     output = sched.schedule()
-    blocks = [
-        block
-        for group in sched.kv_cache_manager.get_blocks(request.request_id).blocks
-        for block in group
-    ]
+    blocks = [block for group in sched.kv_cache_manager.get_blocks(request.request_id).blocks for block in group]
     sched.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert sched.requests[request.request_id] is request
     assert all(block.ref_cnt > 0 for block in blocks)
@@ -373,15 +355,10 @@ def refill_boundary():
 
     def build(num_running=31, committed_outputs=62, max_tokens=64):
         sched = scheduler(
-            max_num_seqs=64,
-            max_num_batched_tokens=10240,
-            max_model_len=8192,
-            enable_prefix_caching=False,
+            max_num_seqs=64, max_num_batched_tokens=10240, max_model_len=8192, enable_prefix_caching=False
         )
         sched.sawtooth_available_batches = 1
-        requests = create_requests(
-            num_running, num_tokens=8, max_tokens=max_tokens, ignore_eos=True
-        )
+        requests = create_requests(num_running, num_tokens=8, max_tokens=max_tokens, ignore_eos=True)
         for request in requests:
             sched.add_request(request)
         for _ in range(committed_outputs):
@@ -393,18 +370,14 @@ def refill_boundary():
             sched.update_from_output(committed, result(committed))
         predecessor = sched.schedule()
         enable_successor(sched, predecessor)
-        (fresh,) = create_requests(
-            1, num_tokens=128, req_ids=["fresh"], ignore_eos=True
-        )
+        (fresh,) = create_requests(1, num_tokens=128, req_ids=["fresh"], ignore_eos=True)
         sched.add_request(fresh)
         return sched, requests, predecessor, fresh
 
     return build
 
 
-def test_refill_boundary_current_auto_mixes_final_decode_with_new_prefill(
-    refill_boundary,
-):
+def test_refill_boundary_current_auto_mixes_final_decode_with_new_prefill(refill_boundary):
     sched, requests, predecessor, fresh = refill_boundary()
     assert all(request.num_output_tokens == 62 for request in requests)
     assert all(request.num_output_placeholders == 1 for request in requests)
@@ -415,19 +388,14 @@ def test_refill_boundary_current_auto_mixes_final_decode_with_new_prefill(
     for request in requests:
         assert mixed.num_scheduled_tokens[request.request_id] == 1
         step = mixed.sawtooth_request_steps[request.request_id]
-        assert (
-            step.predecessor
-            == predecessor.sawtooth_request_steps[request.request_id].key
-        )
+        assert step.predecessor == predecessor.sawtooth_request_steps[request.request_id].key
         assert (step.token_start, step.token_end) == (70, 71)
         assert request.num_output_placeholders == 2
     assert sched.max_num_scheduled_tokens == 10240
 
 
 @pytest.mark.parametrize("capacity_bound", [False, True])
-def test_refill_boundary_dp_throttle_is_not_strict_decode_selection(
-    refill_boundary, capacity_bound
-):
+def test_refill_boundary_dp_throttle_is_not_strict_decode_selection(refill_boundary, capacity_bound):
     sched, requests, _, fresh = refill_boundary(num_running=2, committed_outputs=1)
     sched.prefill_capacity_bound = capacity_bound
     output = sched.schedule(throttle_prefills=True)
@@ -435,9 +403,7 @@ def test_refill_boundary_dp_throttle_is_not_strict_decode_selection(
     assert (fresh.request_id in output.num_scheduled_tokens) is capacity_bound
 
 
-def test_refill_boundary_pending_final_sample_is_not_decode_eligible(
-    refill_boundary,
-):
+def test_refill_boundary_pending_final_sample_is_not_decode_eligible(refill_boundary):
     sched, requests, _, fresh = refill_boundary(num_running=2, committed_outputs=63)
     output = sched.schedule()
     assert output.num_scheduled_tokens == {fresh.request_id: 128}
@@ -449,11 +415,7 @@ def test_refill_boundary_throttle_admits_one_token_new_prefill(prefill_length):
     sched = scheduler()
     sched.sawtooth_available_batches = 1
     source, fresh = create_requests(
-        2,
-        num_tokens=prefill_length,
-        same_prompt=True,
-        max_tokens=1,
-        req_ids=["prefix-source", "fresh"],
+        2, num_tokens=prefill_length, same_prompt=True, max_tokens=1, req_ids=["prefix-source", "fresh"]
     )
     if prefill_length > 1:
         sched.add_request(source)
@@ -481,9 +443,7 @@ def test_refill_boundary_throttle_admits_one_token_new_prefill(prefill_length):
 
 
 @pytest.mark.parametrize("capacity_bound", [False, True])
-def test_blocked_waiter_does_not_block_ready_decode(
-    refill_boundary, monkeypatch, capacity_bound
-):
+def test_blocked_waiter_does_not_block_ready_decode(refill_boundary, monkeypatch, capacity_bound):
     sched, requests, _, fresh = refill_boundary(num_running=2, committed_outputs=1)
     sched.prefill_capacity_bound = capacity_bound
     fresh.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
@@ -500,9 +460,7 @@ def test_blocked_waiter_does_not_block_ready_decode(
     assert fresh.num_computed_tokens == 0 and fresh in sched.waiting
 
 
-def test_candidate_hint_is_read_only_and_shares_final_token_guard(
-    refill_boundary, monkeypatch
-):
+def test_candidate_hint_is_read_only_and_shares_final_token_guard(refill_boundary, monkeypatch):
     sched, requests, _, _ = refill_boundary(num_running=2, committed_outputs=63)
 
     def forbidden(*args, **kwargs):
@@ -529,9 +487,7 @@ def test_decode_hint_uses_next_step_cadence_and_actual_model_limit(refill_bounda
     assert output.num_scheduled_tokens == {"fresh": 128}
 
 
-def test_decode_hint_can_fail_allocation_without_rescheduling(
-    refill_boundary, monkeypatch
-):
+def test_decode_hint_can_fail_allocation_without_rescheduling(refill_boundary, monkeypatch):
     sched, (request,), _, fresh = refill_boundary(num_running=1, committed_outputs=1)
     calls = []
 
@@ -571,10 +527,7 @@ def test_mixed_candidates_share_native_sequence_and_token_budget(refill_boundary
 def test_mixed_admission_classification_is_immutable(refill_boundary):
     sched, requests, _, fresh = refill_boundary(num_running=2, committed_outputs=1)
     output = sched.schedule()
-    assert output.num_scheduled_tokens == {
-        **{r.request_id: 1 for r in requests},
-        fresh.request_id: 128,
-    }
+    assert output.num_scheduled_tokens == {**{r.request_id: 1 for r in requests}, fresh.request_id: 128}
     assert output.sawtooth_has_decode
     assert sched._sawtooth_prefill_lens[fresh.request_id] == 128
     sched.schedule()
@@ -622,11 +575,7 @@ def test_exhausted_budget_does_not_force_an_extra_prefill():
 def test_new_single_query_prefill_is_not_a_decode_candidate(prefill_length):
     sched = scheduler()
     source, fresh = create_requests(
-        2,
-        num_tokens=prefill_length,
-        same_prompt=True,
-        max_tokens=1,
-        req_ids=["prefix-source", "fresh"],
+        2, num_tokens=prefill_length, same_prompt=True, max_tokens=1, req_ids=["prefix-source", "fresh"]
     )
     if prefill_length > 1:
         sched.add_request(source)
@@ -692,11 +641,7 @@ def test_prefill_opportunity_preserves_full_single_prompt_budget(tmp_path):
     config = json.loads(config_path.read_text())
     config["max_position_embeddings"] = 16384
     config_path.write_text(json.dumps(config))
-    sched = scheduler(
-        max_num_batched_tokens=10240,
-        max_model_len=16384,
-        enable_prefix_caching=False,
-    )
+    sched = scheduler(max_num_batched_tokens=10240, max_model_len=16384, enable_prefix_caching=False)
     (request,) = create_requests(1, num_tokens=12288, max_tokens=4)
     sched.add_request(request)
     output = sched.schedule(throttle_prefills=True)
@@ -724,9 +669,7 @@ def test_decode_successor_has_a_distinct_lease_before_predecessor_output():
     sched.update_from_output(first, result(first))
     assert request.num_in_flight_tokens == 1
     assert request.num_output_placeholders == 1
-    assert (
-        sched.sawtooth_request_ledger.requests[request.request_id].completed_end == 32
-    )
+    assert sched.sawtooth_request_ledger.requests[request.request_id].completed_end == 32
     sched.update_from_output(second, result(second))
     assert request.num_in_flight_tokens == request.num_output_placeholders == 0
     assert request.num_output_tokens == 2
@@ -734,14 +677,8 @@ def test_decode_successor_has_a_distinct_lease_before_predecessor_output():
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_known_prefill_successor_does_not_require_sample_or_publish_later_prefix(
-    async_scheduling, monkeypatch
-):
-    sched = scheduler(
-        async_scheduling=async_scheduling,
-        max_num_batched_tokens=16,
-        max_model_len=128,
-    )
+def test_known_prefill_successor_does_not_require_sample_or_publish_later_prefix(async_scheduling, monkeypatch):
+    sched = scheduler(async_scheduling=async_scheduling, max_num_batched_tokens=16, max_model_len=128)
     request, probe = create_requests(2, num_tokens=48, same_prompt=True)
     sched.add_request(request)
     first = sched.schedule()
@@ -782,11 +719,7 @@ def test_stop_or_abort_retains_both_leases_and_discards_successor(abort):
     first = sched.schedule()
     enable_successor(sched, first)
     second = sched.schedule()
-    blocks = [
-        b
-        for group in sched.kv_cache_manager.get_blocks(request.request_id).blocks
-        for b in group
-    ]
+    blocks = [b for group in sched.kv_cache_manager.get_blocks(request.request_id).blocks for b in group]
     if abort:
         sched.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     sched.update_from_output(first, result(first))
@@ -816,9 +749,7 @@ def test_allocation_recycles_only_the_oldest_completed_boundary(monkeypatch):
         removed_at.append(completed)
         return original(rid, completed, *args, **kwargs)
 
-    monkeypatch.setattr(
-        sched.kv_cache_manager.coordinator, "remove_skipped_blocks", record
-    )
+    monkeypatch.setattr(sched.kv_cache_manager.coordinator, "remove_skipped_blocks", record)
     enable_successor(sched, first)
     second = sched.schedule()
     assert removed_at[-1] == 0  # optimistic start=16, predecessor still live
@@ -836,11 +767,7 @@ def test_sliding_window_does_not_drop_blocks_used_by_either_live_step():
         num_blocks=12,
         enable_prefix_caching=False,
         kv_cache_spec=SlidingWindowSpec(
-            block_size=16,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.float16,
-            sliding_window=16,
+            block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16, sliding_window=16
         ),
     )
     (request,) = create_requests(1, num_tokens=96)
@@ -878,12 +805,7 @@ def test_speculative_request_waits_for_acceptance_while_other_requests_can_run()
     ledger.reject(step, 5)
     request.num_in_flight_tokens = 0
     assert sched.sawtooth_can_schedule(request)
-    assert (
-        ledger.admit(
-            request.request_id, 35, 8, True, num_speculative_tokens=7
-        ).token_start
-        == 35
-    )
+    assert ledger.admit(request.request_id, 35, 8, True, num_speculative_tokens=7).token_start == 35
 
 
 @pytest.mark.parametrize("accepted", [0, 3, 7])
@@ -901,10 +823,7 @@ def test_speculative_cache_does_not_publish_tokens_before_hashes_exist(accepted)
     output.sampled_token_ids = [[7] * (accepted + 1)]
     sched.update_from_output(decode, output)
     assert request.num_computed_tokens == 31 + accepted
-    assert (
-        sched.sawtooth_request_ledger.requests[request.request_id].completed_end
-        == 31 + accepted
-    )
+    assert sched.sawtooth_request_ledger.requests[request.request_id].completed_end == 31 + accepted
     assert request.num_output_placeholders == 0
 
 
@@ -918,11 +837,7 @@ def test_completed_prefill_reclaims_window_before_next_admission(prefix_caching)
         block_size=1,
         enable_prefix_caching=prefix_caching,
         kv_cache_spec=SlidingWindowSpec(
-            block_size=1,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=4,
+            block_size=1, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=4
         ),
     )
     (request,) = create_requests(1, num_tokens=48, max_tokens=8, block_size=1)
@@ -961,11 +876,7 @@ def pressure_pair(*, replay=False):
         block_size=1,
         enable_prefix_caching=False,
         kv_cache_spec=SlidingWindowSpec(
-            block_size=1,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=4,
+            block_size=1, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=4
         ),
     )
     sched.scheduler_reserve_full_isl = False
@@ -1000,10 +911,7 @@ def test_kv_pressure_pair_budget_includes_recompute(replay):
     sched, decode, prefill, _ = pressure_pair(replay=replay)
     output = sched.schedule()
     assert decode.num_preemptions == prefill.num_preemptions == 0
-    assert output.num_scheduled_tokens == {
-        decode.request_id: 1,
-        prefill.request_id: 14,
-    }
+    assert output.num_scheduled_tokens == {decode.request_id: 1, prefill.request_id: 14}
 
 
 @pytest.mark.parametrize("restore", [False, True])

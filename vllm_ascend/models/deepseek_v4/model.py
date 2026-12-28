@@ -77,12 +77,11 @@ from vllm.model_executor.models.interfaces import (
     SupportsLoRA,
     SupportsPP,
 )
-from vllm_ascend.sawtooth.model import SawtoothModelMixin
+from vllm_ascend.sawtooth.model import make_layers, SawtoothModelMixin
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
     WeightsMapper,
     is_pp_missing_parameter,
-    make_layers,
     maybe_prefix,
 )
 from vllm.platforms import current_platform

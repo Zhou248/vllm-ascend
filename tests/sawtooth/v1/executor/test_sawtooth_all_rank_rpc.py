@@ -13,19 +13,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc, _use_async_output
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, AsyncModelRunnerOutput
 
 from vllm_ascend.sawtooth.engine import LogicalBatch, SawtoothEngine
-from vllm.v1.executor.multiproc_executor import (
-    MultiprocExecutor,
-    WorkerProc,
-    _use_async_output,
-)
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, AsyncModelRunnerOutput
-from vllm_ascend.sawtooth.protocol import (
-    SawtoothExecution,
-    SawtoothRoundCompleted,
-    SawtoothRoundSubmitted,
-)
+from vllm_ascend.sawtooth.protocol import SawtoothExecution, SawtoothRoundCompleted, SawtoothRoundSubmitted
 
 
 class Queue:
@@ -49,9 +41,7 @@ class Queue:
 
 def executor_fixture(enabled=True):
     executor = object.__new__(MultiprocExecutor)
-    executor.vllm_config = SimpleNamespace(
-        additional_config={"sawtooth_pipeline": {"enabled": enabled}}
-    )
+    executor.vllm_config = SimpleNamespace(additional_config={"sawtooth_pipeline": {"enabled": enabled}})
     executor._sawtooth_enabled = enabled
     executor._sawtooth_failure = None
     executor.is_failed = False
@@ -67,19 +57,13 @@ def executor_fixture(enabled=True):
 
 
 def output(round_id=0, command_seq=0):
-    return SimpleNamespace(
-        sawtooth_execution=SawtoothExecution(
-            0, round_id, 2, command_seq, 0, 1, "test-plan"
-        )
-    )
+    return SimpleNamespace(sawtooth_execution=SawtoothExecution(0, round_id, 2, command_seq, 0, 1, "test-plan"))
 
 
 def responses(executor, values, failure_rank=None):
     status = WorkerProc.ResponseStatus
     for rank, value in enumerate(values):
-        executor.response_mqs[rank].enqueue(
-            (status.FAILURE if rank == failure_rank else status.SUCCESS, value)
-        )
+        executor.response_mqs[rank].enqueue((status.FAILURE if rank == failure_rank else status.SUCCESS, value))
 
 
 def acknowledgements(command):
@@ -155,9 +139,7 @@ def test_failure_poisons_later_metadata_and_sample_without_mq_reads(failed_rank)
     executor, reads = executor_fixture()
     scheduled = output()
     first = executor.execute_model(scheduled, non_block=True)
-    control = executor.execute_model(
-        SimpleNamespace(sawtooth_execution=None), non_block=True
-    )
+    control = executor.execute_model(SimpleNamespace(sawtooth_execution=None), non_block=True)
     utility = executor.collective_rpc("check_health", non_block=True)
     terminal = executor.sample_tokens(None, non_block=True)
     values = acknowledgements(scheduled.sawtooth_execution)
@@ -233,9 +215,7 @@ def test_nonreply_async_output_failure_reaches_executor():
 
 def test_metadata_control_keeps_empty_output_semantics():
     executor, reads = executor_fixture()
-    future = executor.execute_model(
-        SimpleNamespace(sawtooth_execution=None), non_block=True
-    )
+    future = executor.execute_model(SimpleNamespace(sawtooth_execution=None), non_block=True)
     responses(executor, [EMPTY_MODEL_RUNNER_OUTPUT] * 8)
     assert future.result() is EMPTY_MODEL_RUNNER_OUTPUT
     assert reads == list(range(8))
@@ -256,9 +236,7 @@ def test_feature_off_keeps_unique_rank_wire_and_reads():
 
 def test_feature_off_connector_aggregation_is_unchanged():
     executor, reads = executor_fixture(enabled=False)
-    aggregator = SimpleNamespace(
-        aggregate=Mock(side_effect=lambda values, output_rank: values[output_rank])
-    )
+    aggregator = SimpleNamespace(aggregate=Mock(side_effect=lambda values, output_rank: values[output_rank]))
     executor.kv_output_aggregator = aggregator
     values = [object() for _ in range(8)]
     future = executor.sample_tokens(None, non_block=True)
@@ -293,10 +271,7 @@ def test_engine_does_not_commit_or_release_slot_on_all_rank_failure():
     engine.active = deque([batch])
     engine.controls = deque()
     engine.slots = deque()
-    engine.core = SimpleNamespace(
-        scheduler=SimpleNamespace(update_from_output=Mock()),
-        _process_aborts_queue=Mock(),
-    )
+    engine.core = SimpleNamespace(scheduler=SimpleNamespace(update_from_output=Mock()), _process_aborts_queue=Mock())
     with pytest.raises(RuntimeError, match="rank0 fails"):
         engine._retire()
     engine.core.scheduler.update_from_output.assert_not_called()
@@ -339,10 +314,7 @@ def test_sync_sawtooth_response_queue_keeps_original_objects_fifo_and_failure():
     worker.enqueue_output(first)
     worker.enqueue_output(failure)
     status = WorkerProc.ResponseStatus
-    assert queued_responses == [
-        (status.SUCCESS, original),
-        (status.FAILURE, "sync sawtooth worker failure"),
-    ]
+    assert queued_responses == [(status.SUCCESS, original), (status.FAILURE, "sync sawtooth worker failure")]
     assert worker.use_async_scheduling is False
 
 
@@ -361,16 +333,12 @@ def test_sync_feature_off_still_enqueues_response_directly():
 
 @pytest.mark.parametrize("fault_tolerant", [False, True])
 @pytest.mark.parametrize("with_kv", [False, True])
-def test_shared_collector_preserves_native_failure_and_kv_output(
-    fault_tolerant, with_kv
-):
+def test_shared_collector_preserves_native_failure_and_kv_output(fault_tolerant, with_kv):
     from vllm.config import ParallelConfig, VllmConfig
     from vllm.v1.outputs import KVConnectorOutput
 
     executor, reads = executor_fixture(enabled=False)
-    executor.vllm_config = VllmConfig(
-        parallel_config=ParallelConfig(enable_fault_tolerance=fault_tolerant)
-    )
+    executor.vllm_config = VllmConfig(parallel_config=ParallelConfig(enable_fault_tolerance=fault_tolerant))
     aggregator = Mock()
     values = [EMPTY_MODEL_RUNNER_OUTPUT] * 8
     kv = KVConnectorOutput()
@@ -382,9 +350,7 @@ def test_shared_collector_preserves_native_failure_and_kv_output(
         else:
             result_status = status.SUCCESS
         executor.response_mqs[rank].enqueue((result_status, value))
-    future = executor.collective_rpc(
-        "execute_model", non_block=True, kv_output_aggregator=aggregator
-    )
+    future = executor.collective_rpc("execute_model", non_block=True, kv_output_aggregator=aggregator)
     with pytest.raises(RuntimeError):
         future.result()
     assert reads == (list(range(8)) if fault_tolerant else [0])

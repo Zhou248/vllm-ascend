@@ -7,11 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_ascend.sawtooth.config import (
-    SawtoothConfig,
-    StagePlan,
-    get_sawtooth_plan,
-)
+from vllm_ascend.sawtooth.config import SawtoothConfig, StagePlan, get_sawtooth_plan
 
 
 @pytest.mark.parametrize("pipeline_size", [2, 3, 4])
@@ -22,20 +18,13 @@ def test_interleaving_preserves_global_layer_order(pipeline_size, virtual_size):
     assert [i for stage in plan.stages for i in stage.layer_ids] == list(range(layers))
     for rank in range(pipeline_size):
         stages = plan.local_stages(rank)
-        assert [s.group_id for s in stages] == list(
-            range(rank, plan.num_groups, pipeline_size)
-        )
-        assert all(
-            plan.stage_for_round(rank, r) == stage for r, stage in enumerate(stages)
-        )
+        assert [s.group_id for s in stages] == list(range(rank, plan.num_groups, pipeline_size))
+        assert all(plan.stage_for_round(rank, r) == stage for r, stage in enumerate(stages))
     with pytest.raises(FrozenInstanceError):
         plan.stages[0].start_layer = 1
 
 
-@pytest.mark.parametrize(
-    "boundaries",
-    [(0, 4, 2, 6, 8), (0, 2, 2, 6, 8), (1, 2, 4, 6, 8), (0, 2, 4, 6, 7)],
-)
+@pytest.mark.parametrize("boundaries", [(0, 4, 2, 6, 8), (0, 2, 2, 6, 8), (1, 2, 4, 6, 8), (0, 2, 4, 6, 7)])
 def test_reject_incomplete_or_reordered_layer_coverage(boundaries):
     with pytest.raises(ValueError, match="layer_boundaries"):
         StagePlan.build(SawtoothConfig(True, 2, boundaries), 8, 2)
@@ -52,13 +41,7 @@ def test_plan_identity_changes_with_boundaries_not_live_batch_window():
 @pytest.mark.parametrize("enabled", [True, False])
 def test_early_admission_is_policy_not_stage_identity(enabled):
     config = SimpleNamespace(
-        additional_config={
-            "sawtooth_pipeline": {
-                "enabled": True,
-                "virtual_size": 2,
-                "enable_early_admission": enabled,
-            }
-        }
+        additional_config={"sawtooth_pipeline": {"enabled": True, "virtual_size": 2, "enable_early_admission": enabled}}
     )
     policy = SawtoothConfig.from_vllm_config(config)
     assert policy.enable_early_admission is enabled
@@ -81,33 +64,20 @@ def test_early_admission_defaults_on_and_unknown_options_fail():
 def test_early_admission_rejects_non_boolean(value):
     with pytest.raises(ValueError, match="enable_early_admission must be a boolean"):
         SawtoothConfig(enable_early_admission=value)
-    config = SimpleNamespace(
-        additional_config={
-            "sawtooth_pipeline": {
-                "enable_early_admission": value,
-            }
-        }
-    )
+    config = SimpleNamespace(additional_config={"sawtooth_pipeline": {"enable_early_admission": value}})
     with pytest.raises(ValueError, match="enable_early_admission must be a boolean"):
         SawtoothConfig.from_vllm_config(config)
 
 
 def test_one_virtual_stage_matches_ordinary_uneven_pp_partition():
     plan = StagePlan.build(SawtoothConfig(True, 1), 10, 4)
-    assert [(s.start_layer, s.end_layer) for s in plan.stages] == [
-        (0, 2),
-        (2, 5),
-        (5, 8),
-        (8, 10),
-    ]
+    assert [(s.start_layer, s.end_layer) for s in plan.stages] == [(0, 2), (2, 5), (5, 8), (8, 10)]
 
 
 def test_disabled_keeps_ordinary_pp_and_enabled_rejects_speculation():
     config = SimpleNamespace(additional_config={})
     assert get_sawtooth_plan(config, 8) is None
-    config.additional_config = {
-        "sawtooth_pipeline": {"enabled": True, "virtual_size": 2}
-    }
+    config.additional_config = {"sawtooth_pipeline": {"enabled": True, "virtual_size": 2}}
     config.parallel_config = SimpleNamespace(pipeline_parallel_size=2)
     config.speculative_config = object()
     with pytest.raises(ValueError, match="speculative"):
@@ -119,9 +89,7 @@ def dspark_config():
         additional_config={"sawtooth_pipeline": {"enabled": True, "virtual_size": 2}},
         use_v2_model_runner=True,
         parallel_config=SimpleNamespace(pipeline_parallel_size=2),
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
-        ),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])),
         scheduler_config=SimpleNamespace(async_scheduling=True),
         speculative_config=SimpleNamespace(method="dspark", enforce_eager=True),
     )
@@ -157,9 +125,7 @@ def test_pcp4_or_8_tp1_pp2_capability_is_supported(pcp, tp, pp):
         additional_config={"sawtooth_pipeline": {"enabled": True}},
         use_v2_model_runner=True,
         parallel_config=SimpleNamespace(
-            prefill_context_parallel_size=pcp,
-            tensor_parallel_size=tp,
-            pipeline_parallel_size=pp,
+            prefill_context_parallel_size=pcp, tensor_parallel_size=tp, pipeline_parallel_size=pp
         ),
     )
     if pcp in (4, 8) and tp == 1 and pp == 2:
@@ -177,9 +143,7 @@ def test_sas_metadata_reuse_is_explicit_and_requires_boolean():
     from vllm_ascend.sawtooth.config import SawtoothConfig
 
     assert not SawtoothConfig().enable_sas_metadata_reuse
-    config = SimpleNamespace(
-        additional_config={"sawtooth_pipeline": {"enable_sas_metadata_reuse": True}}
-    )
+    config = SimpleNamespace(additional_config={"sawtooth_pipeline": {"enable_sas_metadata_reuse": True}})
     assert SawtoothConfig.from_vllm_config(config).enable_sas_metadata_reuse
     with pytest.raises(ValueError):
         SawtoothConfig(enable_sas_metadata_reuse="true")
@@ -192,21 +156,14 @@ def test_decode_sas_reuse_config_is_explicit_and_boolean():
     from vllm_ascend.sawtooth.config import SawtoothConfig
 
     assert not SawtoothConfig().enable_decode_sas_metadata_reuse
-    cfg = SimpleNamespace(
-        additional_config={
-            "sawtooth_pipeline": {
-                "enable_decode_sas_metadata_reuse": True,
-            }
-        }
-    )
+    cfg = SimpleNamespace(additional_config={"sawtooth_pipeline": {"enable_decode_sas_metadata_reuse": True}})
     assert SawtoothConfig.from_vllm_config(cfg).enable_decode_sas_metadata_reuse
-    cfg.additional_config["sawtooth_pipeline"]["enable_decode_sas_metadata_reuse"] = (
-        "true"
-    )
+    cfg.additional_config["sawtooth_pipeline"]["enable_decode_sas_metadata_reuse"] = "true"
     import pytest
 
     with pytest.raises(ValueError, match="enable_decode_sas_metadata_reuse"):
         SawtoothConfig.from_vllm_config(cfg)
+
 
 @pytest.mark.parametrize("pcp", [4, 8])
 def test_dspark_pcp_requires_tp1_and_keeps_draft_safety_checks(pcp):

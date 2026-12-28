@@ -18,12 +18,7 @@ from vllm_ascend.sawtooth.config import StageSpec
 
 
 @support_torch_compile(
-    dynamic_arg_dims={
-        "input_ids": 0,
-        "positions": -1,
-        "intermediate_tensors": 0,
-        "inputs_embeds": 0,
-    }
+    dynamic_arg_dims={"input_ids": 0, "positions": -1, "intermediate_tensors": 0, "inputs_embeds": 0}
 )
 class _CompiledSawtoothStage(nn.Module):
     """One immutable group with its own compiler and graph identity."""
@@ -64,10 +59,7 @@ class SawtoothStageModule(nn.Module):
         self.vllm_config.compilation_config = copy(vllm_config.compilation_config)
         self.vllm_config.compilation_config.local_cache_dir = ""
         identity = f"sawtooth_{owner.sawtooth_plan.plan_id}_g{stage.group_id}"
-        self.vllm_config.additional_config = {
-            **vllm_config.additional_config,
-            "sawtooth_stage_identity": identity,
-        }
+        self.vllm_config.additional_config = {**vllm_config.additional_config, "sawtooth_stage_identity": identity}
         with set_current_vllm_config(self.vllm_config), set_model_tag(identity):
             self.compiled_stage = _CompiledSawtoothStage(vllm_config=self.vllm_config, owner=owner, stage=stage)
 
@@ -171,3 +163,20 @@ def decoder_carry_schema(model, group_id, num_tokens):
         return {}
     shape = (num_tokens, model.config.hidden_size)
     return {key: (shape, model.sawtooth_dtype) for key in ("hidden_states", "residual")}
+
+
+def make_layers(num_hidden_layers, layer_fn, prefix, *, sawtooth_plan=None):
+    """Use upstream construction for contiguous PP and local index lists for disjoint stages."""
+    from vllm.model_executor.models.utils import PPMissingLayer
+    from vllm.model_executor.models.utils import make_layers as native
+
+    if sawtooth_plan is None:
+        return native(num_hidden_layers, layer_fn, prefix)
+    from vllm.distributed.parallel_state import get_pp_group
+    from vllm.model_executor.offloader import get_offloader
+
+    local_ids = sawtooth_plan.local_layer_ids(get_pp_group().rank_in_group)
+    local = set(local_ids)
+    modules = iter(get_offloader().wrap_modules(layer_fn(prefix=f"{prefix}.{idx}") for idx in local_ids))
+    layers = nn.ModuleList(next(modules) if idx in local else PPMissingLayer() for idx in range(num_hidden_layers))
+    return local_ids[0], local_ids[-1] + 1, layers

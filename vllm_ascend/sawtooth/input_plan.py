@@ -9,16 +9,7 @@ def build_cpu_input_plan(output, decode_query_len=1):
     if not counts:
         return None
     drafts = output.scheduled_spec_decode_tokens
-    ids = tuple(
-        sorted(
-            counts,
-            key=lambda rid: (
-                not drafts.get(rid),
-                counts[rid] != decode_query_len,
-                counts[rid],
-            ),
-        )
-    )
+    ids = tuple(sorted(counts, key=lambda rid: (not drafts.get(rid), counts[rid] != decode_query_len, counts[rid])))
     sizes = tuple(counts[rid] for rid in ids)
     widths = tuple(len(drafts.get(rid, ())) for rid in ids)
     if (

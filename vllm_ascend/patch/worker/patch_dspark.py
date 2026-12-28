@@ -195,6 +195,11 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
         if spec_pp_support is not None:
             partition_mask = patch.object(vllm_envs, "VLLM_PP_LAYER_PARTITION", None)
         with partition_mask, draft_config_context(), dspark_context_parallel_config(vllm_config):
+            # The local PP=1 draft cannot own a target virtual stage.
+            extra = getattr(vllm_config, "additional_config", None)
+            if isinstance(extra, dict) and extra.get("sawtooth_pipeline", {}).get("enabled"):
+                vllm_config = copy(vllm_config)
+                vllm_config.additional_config = {**extra, "sawtooth_pipeline": {"enabled": False}}
             return _original_load_dspark_model(target_model, vllm_config)
     finally:
         eagle_utils.maybe_share_target_embed = _original_maybe_share_target_embed

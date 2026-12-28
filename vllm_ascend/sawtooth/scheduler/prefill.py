@@ -308,10 +308,7 @@ class Prefill:
                     )
                 end = request.num_computed_tokens + count
                 decode_blocks += self._sawtooth_required_blocks(
-                    request,
-                    request.num_computed_tokens,
-                    end,
-                    manager.empty_kv_cache_blocks.blocks,
+                    request, request.num_computed_tokens, end, manager.empty_kv_cache_blocks.blocks
                 )
         free = max(0, manager.block_pool.get_num_free_blocks() - decode_blocks)
         available = 0

@@ -2173,11 +2173,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     )
 
     if is_sawtooth_enabled(vllm_config):
-        from vllm_ascend.patch.sawtooth.patch_sawtooth import installed, verify_loaded
+        from vllm_ascend.sawtooth.compat import verify_vllm
 
-        if installed() is None:
-            raise RuntimeError("Enable the Ascend sawtooth bootstrap before importing vLLM")
-        verify_loaded()
+        verify_vllm()
         get_sawtooth_plan(vllm_config, vllm_config.model_config.get_total_num_hidden_layers())
         validate_sawtooth_capabilities(vllm_config, new_config)
     new_config.rl_config.apply(new_config)

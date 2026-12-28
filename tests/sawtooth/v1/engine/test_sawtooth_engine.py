@@ -9,12 +9,8 @@ from types import SimpleNamespace
 import pytest
 
 from vllm_ascend.sawtooth.engine import SawtoothEngine
+from vllm_ascend.sawtooth.protocol import SawtoothRequestLedger, SawtoothRoundCompleted, SawtoothRoundSubmitted
 from vllm_ascend.sawtooth.rpc import FutureWrapper as LazyFuture
-from vllm_ascend.sawtooth.protocol import (
-    SawtoothRequestLedger,
-    SawtoothRoundCompleted,
-    SawtoothRoundSubmitted,
-)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -55,11 +51,7 @@ class Scheduler:
         self.schedule_calls += 1
         self.available_batches.append(self.sawtooth_available_batches)
         request_id = self.waiting.popleft()
-        request = SimpleNamespace(
-            request_id=request_id,
-            num_in_flight_tokens=1,
-            is_finished=lambda: False,
-        )
+        request = SimpleNamespace(request_id=request_id, num_in_flight_tokens=1, is_finished=lambda: False)
         self.running.append(request)
         self.requests[request_id] = request
         return Output(request_id)
@@ -109,17 +101,12 @@ class Executor:
         output = self.commands[-1]
         assert output.sawtooth_execution.is_last_round
         self.samples.append(output.request_id)
-        return LazyFuture(
-            self.responses,
-            lambda: SimpleNamespace(request_id=output.request_id),
-        )
+        return LazyFuture(self.responses, lambda: SimpleNamespace(request_id=output.request_id))
 
 
 def make_engine(count=4, capacity=2, rounds=3, enable_early_admission=None):
     config = SimpleNamespace(
-        additional_config={
-            "sawtooth_pipeline": {"enabled": True, "virtual_size": rounds}
-        },
+        additional_config={"sawtooth_pipeline": {"enabled": True, "virtual_size": rounds}},
         parallel_config=SimpleNamespace(pipeline_parallel_size=2),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(num_hidden_layers=12),
@@ -132,9 +119,7 @@ def make_engine(count=4, capacity=2, rounds=3, enable_early_admission=None):
     )
     scheduler = Scheduler(count)
     if enable_early_admission is not None:
-        config.additional_config["sawtooth_pipeline"]["enable_early_admission"] = (
-            enable_early_admission
-        )
+        config.additional_config["sawtooth_pipeline"]["enable_early_admission"] = enable_early_admission
     executor = Executor()
     core = SimpleNamespace(
         vllm_config=config,
@@ -150,14 +135,8 @@ def make_engine(count=4, capacity=2, rounds=3, enable_early_admission=None):
 @pytest.mark.parametrize("rounds", [2, 3, 4])
 @pytest.mark.parametrize("capacity", [1, 2, 3])
 @pytest.mark.parametrize("enable_early_admission", [None, False])
-def test_lazy_fifo_futures_drain_without_rescheduling_continuations(
-    rounds,
-    capacity,
-    enable_early_admission,
-):
-    engine, scheduler, executor = make_engine(
-        7, capacity, rounds, enable_early_admission
-    )
+def test_lazy_fifo_futures_drain_without_rescheduling_continuations(rounds, capacity, enable_early_admission):
+    engine, scheduler, executor = make_engine(7, capacity, rounds, enable_early_admission)
     for _ in range(100):
         if not scheduler.has_requests() and not engine:
             break
@@ -177,9 +156,7 @@ def test_lazy_fifo_futures_drain_without_rescheduling_continuations(
             assert command.slot_generation > previous
             generations[command.slot_id] = command.slot_generation
     assert list(groups.values()) == [list(range(rounds))] * 7
-    first_rounds = [
-        output.sawtooth_execution.round_id for output in executor.commands[:capacity]
-    ]
+    first_rounds = [output.sawtooth_execution.round_id for output in executor.commands[:capacity]]
     assert first_rounds == [0] * capacity
 
 
@@ -277,16 +254,10 @@ def test_control_failure_before_terminal_prevents_kv_and_output_commit():
 @pytest.mark.parametrize("rounds", [2, 3, 4])
 @pytest.mark.parametrize("count", [1, 2, 7])
 @pytest.mark.parametrize("enable_early_admission", [None, False])
-def test_cohort_refills_before_new_tails_without_early_host_wait(
-    rounds,
-    count,
-    enable_early_admission,
-):
+def test_cohort_refills_before_new_tails_without_early_host_wait(rounds, count, enable_early_admission):
     """PP2's three slots refill in FIFO order before another cohort's tails."""
     capacity = 3
-    engine, scheduler, executor = make_engine(
-        count, capacity, rounds, enable_early_admission
-    )
+    engine, scheduler, executor = make_engine(count, capacity, rounds, enable_early_admission)
     trace = []
 
     def check_no_early_wait():
@@ -294,11 +265,7 @@ def test_cohort_refills_before_new_tails_without_early_host_wait(
         # member of the old cohort must already have its terminal submitted.
         limit = engine.phase_limit
         assert limit is not None
-        assert all(
-            batch.terminal_future is not None
-            for batch in engine.active
-            if batch.batch_id <= limit
-        )
+        assert all(batch.terminal_future is not None for batch in engine.active if batch.batch_id <= limit)
 
     executor.before_response = check_no_early_wait
     for _ in range(100):
@@ -308,36 +275,23 @@ def test_cohort_refills_before_new_tails_without_early_host_wait(
         updates_before = len(scheduler.updates)
         engine.step()
         trace.extend(
-            (
-                "dispatch",
-                out.sawtooth_execution.batch_id,
-                out.sawtooth_execution.round_id,
-            )
+            ("dispatch", out.sawtooth_execution.batch_id, out.sawtooth_execution.round_id)
             for out in executor.commands[commands_before:]
         )
-        trace.extend(
-            ("retire", int(request_id.split("-")[1]))
-            for request_id in scheduler.updates[updates_before:]
-        )
+        trace.extend(("retire", int(request_id.split("-")[1])) for request_id in scheduler.updates[updates_before:])
         assert len(engine.active) + len(engine.slots) == capacity
 
     expected = [("dispatch", batch, 0) for batch in range(min(capacity, count))]
     for start in range(0, count, capacity):
         cohort = range(start, min(start + capacity, count))
-        expected.extend(
-            ("dispatch", batch, round_id)
-            for round_id in range(1, rounds)
-            for batch in cohort
-        )
+        expected.extend(("dispatch", batch, round_id) for round_id in range(1, rounds) for batch in cohort)
         for batch in cohort:
             expected.append(("retire", batch))
             if batch + capacity < count:
                 expected.append(("dispatch", batch + capacity, 0))
     assert trace == expected
     assert not executor.responses
-    assert scheduler.available_batches == [
-        capacity - batch if batch < capacity else 1 for batch in range(count)
-    ]
+    assert scheduler.available_batches == [capacity - batch if batch < capacity else 1 for batch in range(count)]
 
 
 def test_arrival_during_multiround_cohort_cannot_block_older_continuations():
@@ -352,8 +306,7 @@ def test_arrival_during_multiround_cohort_cannot_block_older_continuations():
             break
         engine.step()
     assert [
-        (output.sawtooth_execution.batch_id, output.sawtooth_execution.round_id)
-        for output in executor.commands
+        (output.sawtooth_execution.batch_id, output.sawtooth_execution.round_id) for output in executor.commands
     ] == [(0, 0), (0, 1), (1, 0), (0, 2), (0, 3), (1, 1), (1, 2), (1, 3)]
     assert scheduler.updates == ["request-0", "request-1"]
 
@@ -430,27 +383,20 @@ class ChainedScheduler(Scheduler):
     def sawtooth_can_schedule(self, request):
         return self.admitted < 2 and (
             not request.num_in_flight_tokens
-            or (
-                self.sawtooth_allow_early_admission
-                and self.ledger.can_advance(request.request_id)
-            )
+            or (self.sawtooth_allow_early_admission and self.ledger.can_advance(request.request_id))
         )
 
     def schedule(self, throttle):
         if not self.running:
             rid = self.waiting.popleft()
-            request = SimpleNamespace(
-                request_id=rid, num_in_flight_tokens=0, is_finished=lambda: False
-            )
+            request = SimpleNamespace(request_id=rid, num_in_flight_tokens=0, is_finished=lambda: False)
             self.running.append(request)
             self.requests[rid] = request
         request = self.running[0]
         step = self.ledger.admit(request.request_id, self.admitted, 1, True)
         request.num_in_flight_tokens += 1
         self.admitted += 1
-        return Output(
-            request.request_id, sawtooth_request_steps={request.request_id: step}
-        )
+        return Output(request.request_id, sawtooth_request_steps={request.request_id: step})
 
     def sawtooth_mark_tail_enqueued(self, output):
         for step in output.sawtooth_request_steps.values():
@@ -459,10 +405,7 @@ class ChainedScheduler(Scheduler):
     def update_from_output(self, output, result):
         request = self.requests[output.request_id]
         request.num_in_flight_tokens -= 1
-        self.ledger.settle(
-            output.sawtooth_request_steps[output.request_id],
-            request.num_in_flight_tokens,
-        )
+        self.ledger.settle(output.sawtooth_request_steps[output.request_id], request.num_in_flight_tokens)
         self.updates.append(output.request_id)
         if len(self.updates) == 2:
             self.running.clear()
@@ -478,8 +421,7 @@ def test_same_request_prefill_heads_precede_both_tails_without_terminal_wait():
 
         def sawtooth_can_schedule(self, request):
             return self.admitted < 2 and (
-                not request.num_in_flight_tokens
-                or self.ledger.can_overlap_prefill(request.request_id)
+                not request.num_in_flight_tokens or self.ledger.can_overlap_prefill(request.request_id)
             )
 
         def sawtooth_mark_head_enqueued(self, output):
@@ -489,39 +431,30 @@ def test_same_request_prefill_heads_precede_both_tails_without_terminal_wait():
         def schedule(self, throttle):
             if not self.running:
                 rid = self.waiting.popleft()
-                request = SimpleNamespace(
-                    request_id=rid,
-                    num_in_flight_tokens=0,
-                    is_finished=lambda: False,
-                )
+                request = SimpleNamespace(request_id=rid, num_in_flight_tokens=0, is_finished=lambda: False)
                 self.running.append(request)
                 self.requests[rid] = request
             request = self.running[0]
-            step = self.ledger.admit(
-                request.request_id, self.admitted, 1, self.admitted == 1
-            )
+            step = self.ledger.admit(request.request_id, self.admitted, 1, self.admitted == 1)
             request.num_in_flight_tokens += 1
             self.admitted += 1
-            return Output(
-                request.request_id,
-                sawtooth_request_steps={request.request_id: step},
-            )
+            return Output(request.request_id, sawtooth_request_steps={request.request_id: step})
 
     initial, _, executor = make_engine(1, 2, 2)
     core = initial.core
-    core.vllm_config.additional_config["sawtooth_pipeline"][
-        "enable_prefill_chunk_overlap"
-    ] = True
+    core.vllm_config.additional_config["sawtooth_pipeline"]["enable_prefill_chunk_overlap"] = True
     core.scheduler = scheduler = PrefillScheduler()
     engine = SawtoothEngine(core)
     reads = []
     executor.before_response = lambda: reads.append(True)
     for _ in range(4):
         engine.step()
-    assert [
-        (out.sawtooth_execution.batch_id, out.sawtooth_execution.round_id)
-        for out in executor.commands
-    ] == [(0, 0), (1, 0), (0, 1), (1, 1)]
+    assert [(out.sawtooth_execution.batch_id, out.sawtooth_execution.round_id) for out in executor.commands] == [
+        (0, 0),
+        (1, 0),
+        (0, 1),
+        (1, 1),
+    ]
     assert not reads
     engine.step()
     engine.step()
@@ -530,10 +463,7 @@ def test_same_request_prefill_heads_precede_both_tails_without_terminal_wait():
 
 @pytest.mark.parametrize("rounds", [2, 3, 4])
 @pytest.mark.parametrize("enable_early_admission", [None, True])
-def test_same_request_head_uses_free_slot_before_predecessor_terminal(
-    rounds,
-    enable_early_admission,
-):
+def test_same_request_head_uses_free_slot_before_predecessor_terminal(rounds, enable_early_admission):
     engine, _, executor = make_engine(1, 2, rounds, enable_early_admission)
     scheduler = ChainedScheduler()
     engine.core.scheduler = scheduler
@@ -542,9 +472,7 @@ def test_same_request_head_uses_free_slot_before_predecessor_terminal(
     for _ in range(rounds + 1):
         engine.step()
     commands = [o.sawtooth_execution for o in executor.commands]
-    assert [(c.batch_id, c.round_id) for c in commands] == [
-        (0, r) for r in range(rounds)
-    ] + [(1, 0)]
+    assert [(c.batch_id, c.round_id) for c in commands] == [(0, r) for r in range(rounds)] + [(1, 0)]
     assert not reads and not scheduler.updates
     assert len(engine.active) == 2 and not engine.slots
     assert commands[0].slot_id != commands[-1].slot_id
@@ -599,9 +527,7 @@ def test_failed_sample_enqueue_does_not_certify_a_predecessor():
     assert scheduler.admitted == 1
 
 
-def test_trace_pairs_dispatch_sample_and_terminal_without_changing_order(
-    tmp_path, monkeypatch
-):
+def test_trace_pairs_dispatch_sample_and_terminal_without_changing_order(tmp_path, monkeypatch):
     import json
 
     import vllm_ascend.sawtooth.engine as engine_module
@@ -619,18 +545,8 @@ def test_trace_pairs_dispatch_sample_and_terminal_without_changing_order(
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     dispatch = [r for r in rows if r["event"] == "engine.dispatch.enter"]
     assert [r["command_seq"] for r in dispatch] == [0, 1, 2, 3]
-    assert [(r["batch_id"], r["round_id"]) for r in dispatch] == [
-        (0, 0),
-        (1, 0),
-        (0, 1),
-        (1, 1),
-    ]
-    for event, count in (
-        ("dispatch", 4),
-        ("sample_enqueue", 2),
-        ("retire_wait", 2),
-        ("retire_commit", 2),
-    ):
+    assert [(r["batch_id"], r["round_id"]) for r in dispatch] == [(0, 0), (1, 0), (0, 1), (1, 1)]
+    for event, count in (("dispatch", 4), ("sample_enqueue", 2), ("retire_wait", 2), ("retire_commit", 2)):
         starts = [r for r in rows if r["event"] == f"engine.{event}.enter"]
         ends = [r for r in rows if r["event"] == f"engine.{event}.exit"]
         assert len(starts) == len(ends) == count
@@ -667,9 +583,7 @@ class AdmissionScheduler(Scheduler):
         for index in range(decode_count):
             rid = f"decode-{index}"
             self.ready_decodes.append(rid)
-            request = SimpleNamespace(
-                request_id=rid, num_in_flight_tokens=0, is_finished=lambda: False
-            )
+            request = SimpleNamespace(request_id=rid, num_in_flight_tokens=0, is_finished=lambda: False)
             self.running.append(request)
             self.requests[rid] = request
         self.modes = []
@@ -694,18 +608,14 @@ class AdmissionScheduler(Scheduler):
             return Output(rid, sawtooth_has_decode=True)
         assert not decode_only
         rid = self.waiting.popleft()
-        request = SimpleNamespace(
-            request_id=rid, num_in_flight_tokens=1, is_finished=lambda: False
-        )
+        request = SimpleNamespace(request_id=rid, num_in_flight_tokens=1, is_finished=lambda: False)
         self.running.append(request)
         self.requests[rid] = request
         return Output(rid)
 
 
 def command_order(executor):
-    return [
-        (out.request_id, out.sawtooth_execution.round_id) for out in executor.commands
-    ]
+    return [(out.request_id, out.sawtooth_execution.round_id) for out in executor.commands]
 
 
 def test_budget_pair_accepts_independent_prefill_after_decode_head():
@@ -714,9 +624,7 @@ def test_budget_pair_accepts_independent_prefill_after_decode_head():
     scheduler.sawtooth_request_ledger = SawtoothRequestLedger()
     scheduler.sawtooth_mark_head_enqueued = lambda output: None
     initial.core.scheduler = scheduler
-    initial.core.vllm_config.additional_config["sawtooth_pipeline"][
-        "enable_prefill_chunk_overlap"
-    ] = True
+    initial.core.vllm_config.additional_config["sawtooth_pipeline"]["enable_prefill_chunk_overlap"] = True
     engine = SawtoothEngine(initial.core)
     reads = []
     executor.before_response = lambda: reads.append(True)
@@ -727,10 +635,7 @@ def test_budget_pair_accepts_independent_prefill_after_decode_head():
     scheduler.waiting.append("next-pair")
     engine.step()
     engine.step()
-    assert command_order(executor)[-2:] == [
-        ("decode-0", 1),
-        ("independent-prefill", 1),
-    ]
+    assert command_order(executor)[-2:] == [("decode-0", 1), ("independent-prefill", 1)]
     assert not reads
     engine.step()
     assert command_order(executor)[-1] == ("next-pair", 0)
@@ -749,9 +654,7 @@ def test_independent_heads_can_pair_before_continuations_without_host_wait(round
     engine.step()
     for _ in range(2 * (rounds - 1)):
         engine.step()
-    assert command_order(executor) == [
-        (rid, r) for r in range(rounds) for rid in ("decode-0", "fresh-prefill")
-    ]
+    assert command_order(executor) == [(rid, r) for r in range(rounds) for rid in ("decode-0", "fresh-prefill")]
     assert executor.samples == ["decode-0", "fresh-prefill"]
     assert not reads and not scheduler.updates
     assert scheduler.modes == [(False, False)] * 2
@@ -772,16 +675,13 @@ def test_decode_cohort_keeps_initial_and_refill_window_order(rounds, capacity):
         before_updates = len(scheduler.updates)
         engine.step()
         events.extend(
-            ("dispatch", out.request_id, out.sawtooth_execution.round_id)
-            for out in executor.commands[before_commands:]
+            ("dispatch", out.request_id, out.sawtooth_execution.round_id) for out in executor.commands[before_commands:]
         )
         events.extend(("retire", rid) for rid in scheduler.updates[before_updates:])
     expected = [("dispatch", f"decode-{b}", 0) for b in range(capacity)]
     for start in range(0, count, capacity):
         cohort = range(start, min(start + capacity, count))
-        expected.extend(
-            ("dispatch", f"decode-{b}", r) for r in range(1, rounds) for b in cohort
-        )
+        expected.extend(("dispatch", f"decode-{b}", r) for r in range(1, rounds) for b in cohort)
         for b in cohort:
             expected.append(("retire", f"decode-{b}"))
             if b + capacity < count:
@@ -829,9 +729,7 @@ def test_failed_admission_attempt_still_submits_existing_continuation(has_decode
 
     def with_control(output, non_block):
         if output.sawtooth_execution is None:
-            return LazyFuture(
-                executor.responses, lambda: SimpleNamespace(request_id="empty")
-            )
+            return LazyFuture(executor.responses, lambda: SimpleNamespace(request_id="empty"))
         return execute(output, non_block)
 
     scheduler.schedule = allocation_blocked
@@ -848,9 +746,7 @@ def test_pair_round_order_does_not_depend_on_prefill_decode_labels(decode_mask):
     initial, scheduler, executor = make_engine(6, 3, 2)
     scheduler.sawtooth_request_ledger = SawtoothRequestLedger()
     scheduler.sawtooth_mark_head_enqueued = lambda output: None
-    initial.core.vllm_config.additional_config["sawtooth_pipeline"][
-        "enable_prefill_chunk_overlap"
-    ] = True
+    initial.core.vllm_config.additional_config["sawtooth_pipeline"]["enable_prefill_chunk_overlap"] = True
     original_schedule = scheduler.schedule
 
     def labeled(throttle):
@@ -867,10 +763,7 @@ def test_pair_round_order_does_not_depend_on_prefill_decode_labels(decode_mask):
         engine.step()
         assert len(engine.active) <= 3
     assert command_order(executor) == [
-        (f"request-{b}", r)
-        for start in (0, 2, 4)
-        for r in (0, 1)
-        for b in (start, start + 1)
+        (f"request-{b}", r) for start in (0, 2, 4) for r in (0, 1) for b in (start, start + 1)
     ]
     assert scheduler.updates == [f"request-{b}" for b in range(6)]
     assert not engine and not executor.responses
@@ -936,9 +829,7 @@ def test_empty_admission_without_active_batch_is_consumed_once():
 
     def execute_control(output, non_block):
         assert output.sawtooth_execution is None and non_block
-        return LazyFuture(
-            executor.responses, lambda: SimpleNamespace(request_id="empty")
-        )
+        return LazyFuture(executor.responses, lambda: SimpleNamespace(request_id="empty"))
 
     def update_control(output, result):
         assert output.request_id == result.request_id == "empty"
@@ -982,16 +873,12 @@ def test_single_slot_decode_guard_releases_prefill_after_slot_retirement(rounds)
 @pytest.mark.parametrize("overlap", [False, True])
 def test_dependent_decode_policy_tracks_prefill_candidates(overlap):
     initial, scheduler, executor = make_engine(0, 2, 2)
-    initial.core.vllm_config.additional_config["sawtooth_pipeline"][
-        "enable_prefill_chunk_overlap"
-    ] = overlap
+    initial.core.vllm_config.additional_config["sawtooth_pipeline"]["enable_prefill_chunk_overlap"] = overlap
     scheduler.sawtooth_request_ledger = SawtoothRequestLedger()
     engine = SawtoothEngine(initial.core)
     # A policy hint alone must not fabricate a batch or block engine progress.
     for available in (True, False, True):
-        scheduler.sawtooth_has_prefill_candidate = (
-            lambda available=available, **kwargs: available
-        )
+        scheduler.sawtooth_has_prefill_candidate = lambda available=available, **kwargs: available
         assert engine.step() == ({}, False)
         assert scheduler.sawtooth_defer_dependent_decode == (overlap and available)
     assert not executor.commands
@@ -1040,9 +927,7 @@ class RoundExecutor(Executor):
 def make_round_slot_engine(count=4, capacity=3, rounds=2, overlap=True):
     initial, scheduler, _ = make_engine(count, capacity, rounds)
     initial.core.vllm_config.additional_config["sawtooth_pipeline"].update(
-        enable_round_slot_scheduling=True,
-        enable_prefill_chunk_overlap=overlap,
-        enable_prefill_pair_balance=True,
+        enable_round_slot_scheduling=True, enable_prefill_chunk_overlap=overlap, enable_prefill_pair_balance=True
     )
     scheduler.sawtooth_request_ledger = SawtoothRequestLedger()
     scheduler.sawtooth_mark_head_enqueued = lambda output: None
@@ -1055,11 +940,7 @@ def test_round_slots_yield_after_fifo_completion_before_refilling():
     engine, scheduler, executor = make_round_slot_engine()
     for _ in range(3):
         assert engine.step() == (None, True)
-    assert command_order(executor) == [
-        ("request-0", 0),
-        ("request-1", 0),
-        ("request-0", 1),
-    ]
+    assert command_order(executor) == [("request-0", 0), ("request-1", 0), ("request-0", 1)]
     assert len(engine.execution_queue) == 3
     assert len(engine.active) == 2 and len(engine.slots) == 1
 
@@ -1159,9 +1040,7 @@ def test_round_slots_reject_ack_or_failure_without_releasing_leases(failure):
 
 
 @pytest.mark.parametrize("sample_failure", ["exception", "missing_output"])
-def test_round_slots_final_completion_does_not_release_kv_before_valid_sample(
-    sample_failure,
-):
+def test_round_slots_final_completion_does_not_release_kv_before_valid_sample(sample_failure):
     engine, scheduler, executor = make_round_slot_engine(count=2)
 
     def sample_tokens(grammar, non_block):
@@ -1195,12 +1074,8 @@ def test_round_slots_final_completion_does_not_release_kv_before_valid_sample(
     assert scheduler.requests["request-0"].num_in_flight_tokens == 1
 
 
-@pytest.mark.parametrize(
-    "capacity,rounds,overlap", [(1, 2, True), (2, 2, True), (3, 3, True), (3, 2, False)]
-)
-def test_round_slots_reject_unsafe_or_unsupported_execution_plans(
-    capacity, rounds, overlap
-):
+@pytest.mark.parametrize("capacity,rounds,overlap", [(1, 2, True), (2, 2, True), (3, 3, True), (3, 2, False)])
+def test_round_slots_reject_unsafe_or_unsupported_execution_plans(capacity, rounds, overlap):
     with pytest.raises(ValueError, match="Round slot scheduling requires"):
         make_round_slot_engine(capacity=capacity, rounds=rounds, overlap=overlap)
 
@@ -1214,25 +1089,12 @@ def test_round_slots_default_off_and_flag_is_strict_boolean():
             SawtoothConfig(enable_round_slot_scheduling=value)
 
 
-def test_round_slot_completion_is_progress_without_engine_core_idle_backoff():
+def test_round_slot_completion_is_progress_without_engine_core_idle_backoff(monkeypatch):
     """Run the actual Core hook without importing its device dependencies."""
-    import ast
-    from vllm_ascend.patch.sawtooth.patch_sawtooth import installed
-
-    finder = installed()
-    if finder is None:
-        pytest.skip("Requires the opt-in sawtooth import hook")
-    source, text = finder.modules["vllm.v1.engine.core"]
-    tree = ast.parse(text)
-    method = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "_process_engine_step"
-    )
+    upstream = pytest.importorskip("vllm.v1.engine.core", reason="Requires the full vLLM CPU test environment")
     sleeps = []
-    namespace = {"time": SimpleNamespace(sleep=sleeps.append), "get_watch_dog": lambda: SimpleNamespace(feed=lambda: None)}
-    compiled = compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec")
-    exec(compiled, namespace)
+    monkeypatch.setattr(upstream, "time", SimpleNamespace(sleep=sleeps.append))
+    monkeypatch.setattr(upstream, "get_watch_dog", lambda: SimpleNamespace(feed=lambda: None))
     engine, scheduler, executor = make_round_slot_engine(count=2)
     for _ in range(3):
         engine.step()
@@ -1244,7 +1106,7 @@ def test_round_slot_completion_is_progress_without_engine_core_idle_backoff():
         output_queue=SimpleNamespace(put_nowait=lambda output: None),
         post_step=post_steps.append,
     )
-    progressed = namespace["_process_engine_step"](core)
+    progressed = upstream.EngineCoreProc._process_engine_step(core)
     assert sleeps == []
     assert progressed is True and post_steps == [True]
     assert len(executor.commands) == 3  # Yield before the next admission.

@@ -14,9 +14,9 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 
 from vllm.config import VllmConfig
+from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.kv_cache_planning import (
     DefaultKVCacheConfigBuilder,
-    may_override_num_blocks,
     unify_hybrid_kv_cache_specs,
 )
 from vllm.v1.core.kv_cache_planning import (
@@ -526,7 +526,7 @@ def get_ascend_kv_cache_config_from_groups(
         # Preserve #21345's independent-pool override and placement behavior;
         # this path is separate from the model-planner API migration.
         pool_bytes = [_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools]
-        num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+        num_blocks = kv_cache_planning.may_override_num_blocks(vllm_config, num_blocks)
         total_size = num_blocks * sum(pool_bytes)
         kv_cache_tensors: list[KVCacheTensor] = []
         offset = 0

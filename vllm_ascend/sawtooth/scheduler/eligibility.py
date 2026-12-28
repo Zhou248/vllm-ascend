@@ -102,10 +102,7 @@ class Eligibility:
             )
         ):
             return 0
-        return max(
-            0,
-            request.num_tokens_with_spec + request.num_output_placeholders - request.num_computed_tokens,
-        )
+        return max(0, request.num_tokens_with_spec + request.num_output_placeholders - request.num_computed_tokens)
 
     def _sawtooth_is_decode(self, request: Request, num_tokens: int) -> bool:
         # The fallback supports old direct fixtures. Real V2 admissions always

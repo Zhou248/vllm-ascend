@@ -1,7 +1,9 @@
 """Exercise pure-Decode cohort sizing with three in-flight batch slots."""
 
-from .test_sawtooth_scheduler import local_model_config, result, scheduler
 from tests.v1.core.utils import create_requests
+
+from .test_sawtooth_scheduler import local_model_config as local_model_config
+from .test_sawtooth_scheduler import result, scheduler
 
 
 def test_pure_decode_keeps_four_ready_requests_in_one_batch():
@@ -20,8 +22,6 @@ def test_pure_decode_keeps_four_ready_requests_in_one_batch():
     for _ in range(3):
         assert sched._sawtooth_request_cap(False) == 4
         decode = sched.schedule()
-        assert decode.num_scheduled_tokens == {
-            request.request_id: 1 for request in requests
-        }
+        assert decode.num_scheduled_tokens == {request.request_id: 1 for request in requests}
         sched.sawtooth_mark_tail_enqueued(decode)
         sched.update_from_output(decode, result(decode))

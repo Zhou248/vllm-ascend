@@ -9,16 +9,8 @@ from typing import Any
 from vllm_ascend.sawtooth.config import get_sawtooth_plan
 from vllm_ascend.sawtooth.decode_split import split_decode_output
 from vllm_ascend.sawtooth.input_plan import build_cpu_input_plan
-from vllm_ascend.sawtooth.protocol import (
-    SawtoothExecution,
-    SawtoothRoundCompleted,
-    SawtoothRoundSubmitted,
-)
-from vllm_ascend.sawtooth.trace import (
-    command_context,
-    get_sawtooth_schedule_trace,
-    get_sawtooth_trace,
-)
+from vllm_ascend.sawtooth.protocol import SawtoothExecution, SawtoothRoundCompleted, SawtoothRoundSubmitted
+from vllm_ascend.sawtooth.trace import command_context, get_sawtooth_schedule_trace, get_sawtooth_trace
 
 
 @dataclass
@@ -345,10 +337,7 @@ class SawtoothEngine:
         context = None
         if self.trace.enabled:
             context = command_context(replace(batch.scheduler_output, sawtooth_execution=command))
-            context.update(
-                free_execution_slots=self.capacity - len(self.execution_queue),
-                free_slots=len(self.slots),
-            )
+            context.update(free_execution_slots=self.capacity - len(self.execution_queue), free_slots=len(self.slots))
         with self.trace.span("engine.round_retire_wait", context):
             acknowledgement = future.result()
             self._validate_acknowledgement(command, acknowledgement)
@@ -441,12 +430,7 @@ class SawtoothEngine:
         batch = self.active.popleft()
         context = None
         if self.trace.enabled:
-            context = command_context(
-                replace(
-                    batch.scheduler_output,
-                    sawtooth_execution=batch.command_futures[-1][0],
-                )
-            )
+            context = command_context(replace(batch.scheduler_output, sawtooth_execution=batch.command_futures[-1][0]))
             context.update(phase_limit=self.phase_limit, free_slots=len(self.slots))
         with self.trace.span("engine.retire_wait", context):
             output = batch.terminal_future.result()
@@ -548,11 +532,7 @@ class SawtoothEngine:
             if self.trace.enabled:
                 self.trace.emit(
                     "engine.spec_submit_ahead",
-                    {
-                        "batch_id": oldest.batch_id,
-                        "heads": self.submit_ahead_heads,
-                        "tails": self.submit_ahead_tails,
-                    },
+                    {"batch_id": oldest.batch_id, "heads": self.submit_ahead_heads, "tails": self.submit_ahead_tails},
                 )
             return self._retire()
         if not self.active and self.pending_decode_split is None:
@@ -590,8 +570,7 @@ class SawtoothEngine:
         eligible = None
         if self.phase_limit is not None:
             eligible = next(
-                (index for index, batch in enumerate(self.rounds) if batch.batch_id <= self.phase_limit),
-                None,
+                (index for index, batch in enumerate(self.rounds) if batch.batch_id <= self.phase_limit), None
             )
         if eligible is not None:
             batch = self.rounds[eligible]

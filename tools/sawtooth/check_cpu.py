@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run portable tests against unmodified vLLM and the Ascend import adapter in a fresh process."""
+"""Run portable tests against unmodified vLLM and the Ascend platform and worker patches in a fresh process."""
 
 import os
 import subprocess
@@ -28,6 +28,11 @@ def main():
     parser.add_argument(
         "--full", action="store_true", help="Include scheduler, KV and RPC suites with vLLM test fixtures"
     )
+    parser.add_argument(
+        "--offline-a5",
+        action="store_true",
+        help="Use the A5 target for Triton imports in an unprivileged CPU-only test container",
+    )
     args = parser.parse_args()
     stock = args.stock.resolve()
     if not (stock / "vllm/__init__.py").is_file():
@@ -35,8 +40,7 @@ def main():
     if args.full and not (stock / "tests/v1/core/utils.py").is_file():
         raise SystemExit("--full needs the upstream tests in the selected vLLM checkout")
     env = os.environ.copy()
-    bootstrap = root / "vllm_ascend/patch/sawtooth"
-    env["PYTHONPATH"] = os.pathsep.join([str(bootstrap), str(stock), str(root), *filter(None, [env.get("PYTHONPATH")])])
+    env["PYTHONPATH"] = os.pathsep.join([str(stock), str(root), *filter(None, [env.get("PYTHONPATH")])])
     env["PYTHONUTF8"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["HF_HUB_OFFLINE"] = "1"
@@ -46,11 +50,22 @@ def main():
     subprocess.run(
         [
             sys.executable,
-            "-m",
-            "pytest",
+            *(
+                [
+                    "-c",
+                    "import sys, pytest, triton\n"
+                    "triton.runtime.driver.active.utils.get_arch=lambda: 'Ascend950'\n"
+                    "sys.exit(pytest.main(sys.argv[1:]))",
+                ]
+                if args.offline_a5
+                else ["-m", "pytest"]
+            ),
+            *(["-p", "vllm_ascend.patch.platform", "-p", "vllm_ascend.patch.worker"] if args.full else []),
             "--noconftest",
             "-o",
             "addopts=",
+            "-o",
+            "markers=cpu_test: tests that do not require an accelerator",
             "-q",
             "-p",
             "no:cacheprovider",

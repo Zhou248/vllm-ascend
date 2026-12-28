@@ -57,8 +57,7 @@ def make_scheduler():
         for i in range(64)
     ]
     s.sawtooth_request_ledger = NS(
-        allow_prefill_overlap=True,
-        requests={r.request_id: NS(generation=i) for i, r in enumerate(s.running)},
+        allow_prefill_overlap=True, requests={r.request_id: NS(generation=i) for i, r in enumerate(s.running)}
     )
     s.kv_cache_manager = NS(
         block_pool=NS(get_num_free_blocks=lambda: 128),

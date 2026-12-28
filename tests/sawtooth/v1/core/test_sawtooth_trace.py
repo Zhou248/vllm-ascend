@@ -111,18 +111,9 @@ def test_separate_processes_write_separate_files(tmp_path):
     parent = tracing.SawtoothTrace(str(tmp_path))
     parent.emit("parent")
     parent.close()
-    env = dict(
-        os.environ,
-        VLLM_SAWTOOTH_TRACE_DIR=str(tmp_path),
-        VLLM_SAWTOOTH_TRACE_MAX_EVENTS="10",
-    )
-    code = (
-        "import runpy,sys; m=runpy.run_path(sys.argv[1]); "
-        "t=m['get_sawtooth_trace'](); t.emit('child'); t.close()"
-    )
-    subprocess.run(
-        [sys.executable, "-c", code, tracing.__file__], env=env, check=True, timeout=10
-    )
+    env = dict(os.environ, VLLM_SAWTOOTH_TRACE_DIR=str(tmp_path), VLLM_SAWTOOTH_TRACE_MAX_EVENTS="10")
+    code = "import runpy,sys; m=runpy.run_path(sys.argv[1]); t=m['get_sawtooth_trace'](); t.emit('child'); t.close()"
+    subprocess.run([sys.executable, "-c", code, tracing.__file__], env=env, check=True, timeout=10)
     files = list(tmp_path.glob("*.jsonl"))
     assert len(files) == 2
     rows = [json.loads(path.read_text().splitlines()[0]) for path in files]
@@ -131,9 +122,7 @@ def test_separate_processes_write_separate_files(tmp_path):
 
 
 @pytest.mark.parametrize("limit", ["0", "-1", "invalid"])
-def test_invalid_limit_disables_diagnostic_without_affecting_service(
-    tmp_path, monkeypatch, limit
-):
+def test_invalid_limit_disables_diagnostic_without_affecting_service(tmp_path, monkeypatch, limit):
     monkeypatch.setattr(tracing, "_trace", None)
     monkeypatch.setenv("VLLM_SAWTOOTH_TRACE_DIR", str(tmp_path))
     monkeypatch.setenv("VLLM_SAWTOOTH_TRACE_MAX_EVENTS", limit)
@@ -156,13 +145,6 @@ def test_command_metadata_contains_only_cpu_version_identities():
     assert context["has_decode"] is True
     assert context["req_ids"] == ["r"]
     assert context["request_steps"] == [
-        {
-            "req_id": "r",
-            "generation": 4,
-            "step_id": 5,
-            "token_start": 6,
-            "token_end": 7,
-            "produces_sample": True,
-        }
+        {"req_id": "r", "generation": 4, "step_id": 5, "token_start": 6, "token_end": 7, "produces_sample": True}
     ]
     json.dumps(context)

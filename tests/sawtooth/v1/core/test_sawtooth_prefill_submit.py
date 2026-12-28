@@ -1,27 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Completed prefill pairs can submit continuations before old host retirement."""
-import pytest
+
 from concurrent.futures import Future
 
-from .test_sawtooth_admission import (
-    _drain_tail_engine,
-    _tail_engine,
-    admission_scheduler,
-)
+import pytest
+
 from tests.v1.core.utils import create_requests
 
+from . import test_sawtooth_admission as admission
+from .test_sawtooth_admission import _drain_tail_engine, _tail_engine
+
+admission_scheduler = admission.admission_scheduler
 pytestmark = pytest.mark.cpu_test
 
 
-@pytest.mark.parametrize('capacity', [3, 4])
-def test_next_full_prefill_pair_submits_tails_without_retiring_old_pair(
-    admission_scheduler, capacity,
-):
-    engine, sched, executor, request = _tail_engine(
-        admission_scheduler, 2048, capacity=capacity,
-    )
-    (partner,) = create_requests(1, num_tokens=2048, max_tokens=1, req_ids=['partner'])
+@pytest.mark.parametrize("capacity", [3, 4])
+def test_next_full_prefill_pair_submits_tails_without_retiring_old_pair(admission_scheduler, capacity):
+    engine, sched, executor, request = _tail_engine(admission_scheduler, 2048, capacity=capacity)
+    (partner,) = create_requests(1, num_tokens=2048, max_tokens=1, req_ids=["partner"])
     sched.add_request(partner)
     for _ in range(20):
         engine.step()
@@ -46,22 +43,15 @@ def test_next_full_prefill_pair_submits_tails_without_retiring_old_pair(
     assert request.num_in_flight_tokens == partner.num_in_flight_tokens == 0
     heads = [o for o in executor.commands if o.sawtooth_execution.is_first_round]
     assert [o.total_num_scheduled_tokens for o in heads] == [1024] * 4
-    commands = [(o.sawtooth_execution.batch_id, o.sawtooth_execution.round_id)
-                for o in executor.commands]
-    assert commands == [(b, r) for start in (0, 2)
-                        for r in (0, 1) for b in (start, start + 1)]
+    commands = [(o.sawtooth_execution.batch_id, o.sawtooth_execution.round_id) for o in executor.commands]
+    assert commands == [(b, r) for start in (0, 2) for r in (0, 1) for b in (start, start + 1)]
 
 
-@pytest.mark.parametrize('capacity', [3, 4])
-@pytest.mark.parametrize('max_tokens', [1, 2])
-def test_repeated_pair_advance_recycles_slots_and_drains_decode(
-    admission_scheduler, capacity, max_tokens,
-):
-    engine, sched, executor, first = _tail_engine(
-        admission_scheduler, 2048, capacity=capacity, max_tokens=max_tokens,
-    )
-    others = create_requests(2, num_tokens=2048, max_tokens=max_tokens,
-                             req_ids=['second', 'third'])
+@pytest.mark.parametrize("capacity", [3, 4])
+@pytest.mark.parametrize("max_tokens", [1, 2])
+def test_repeated_pair_advance_recycles_slots_and_drains_decode(admission_scheduler, capacity, max_tokens):
+    engine, sched, executor, first = _tail_engine(admission_scheduler, 2048, capacity=capacity, max_tokens=max_tokens)
+    others = create_requests(2, num_tokens=2048, max_tokens=max_tokens, req_ids=["second", "third"])
     for request in others:
         sched.add_request(request)
     peak = _drain_tail_engine(engine, sched)
@@ -83,7 +73,7 @@ def test_repeated_pair_advance_recycles_slots_and_drains_decode(
 
 def four_heads(admission_scheduler):
     engine, sched, executor, first = _tail_engine(admission_scheduler, 2048, capacity=4)
-    (second,) = create_requests(1, num_tokens=2048, max_tokens=1, req_ids=['second'])
+    (second,) = create_requests(1, num_tokens=2048, max_tokens=1, req_ids=["second"])
     sched.add_request(second)
     for _ in range(20):
         engine.step()
@@ -109,20 +99,20 @@ def test_pending_metadata_control_preserves_retirement_boundary(admission_schedu
     _drain_tail_engine(engine, sched)
 
 
-@pytest.mark.parametrize('failed_batch', [0, 2])
-def test_submission_failure_after_pair_advance_does_not_publish_failed_kv(
-    admission_scheduler, failed_batch,
-):
+@pytest.mark.parametrize("failed_batch", [0, 2])
+def test_submission_failure_after_pair_advance_does_not_publish_failed_kv(admission_scheduler, failed_batch):
     engine, sched, executor, first, second = four_heads(admission_scheduler)
     batch = next(b for b in engine.active if b.batch_id == failed_batch)
+
     def fail():
-        raise RuntimeError('injected submission failure')
+        raise RuntimeError("injected submission failure")
+
     batch.command_futures[0][1].get_response = fail
     engine.step()
     engine.step()
     assert engine.phase_limit == 3
     assert len(engine.active) == 4
-    with pytest.raises(RuntimeError, match='injected submission failure'):
+    with pytest.raises(RuntimeError, match="injected submission failure"):
         _drain_tail_engine(engine, sched)
     failed_request = first if failed_batch == 0 else second
     assert failed_request.num_output_tokens == 0

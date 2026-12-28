@@ -31,7 +31,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm_ascend.sawtooth.config import get_sawtooth_plan
-from vllm_ascend.sawtooth.model import SawtoothModelMixin
+from vllm_ascend.sawtooth.model import make_layers, SawtoothModelMixin
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
@@ -62,7 +62,6 @@ from vllm.model_executor.models.utils import (
     PPMissingLayer,
     WeightsMapper,
     is_pp_missing_parameter,
-    make_layers,
     maybe_prefix,
 )
 

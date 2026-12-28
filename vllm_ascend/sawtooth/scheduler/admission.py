@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Interleaved admission. Native scheduling owns allocation, queues and rollback."""
 
-from vllm_ascend.sawtooth.config import SawtoothConfig, is_sawtooth_enabled
+from vllm_ascend.sawtooth.config import SawtoothConfig
 from vllm_ascend.sawtooth.protocol import SawtoothRequestLedger
 from vllm_ascend.sawtooth.trace import admission_snapshot, get_sawtooth_schedule_trace
 
@@ -16,13 +16,12 @@ class SawtoothAdmission(Eligibility, Handoff, Prefill, Decode):
     """Mixin over the upstream scheduler. Do not copy or shadow its live queues."""
 
     def _init_sawtooth(self, vllm_config):
-        self.sawtooth_enabled = is_sawtooth_enabled(vllm_config)
+        config = SawtoothConfig.from_vllm_config(vllm_config)
+        self.sawtooth_enabled = config.enabled
         # Completed requests can still own a runner index until the async
         # successor retires. They are no longer counted in self.running.
         self._sawtooth_retiring: set[str] = set()
-        self.sawtooth_native_decode_stagger = (
-            self.sawtooth_enabled and SawtoothConfig.from_vllm_config(vllm_config).enable_native_decode_stagger
-        )
+        self.sawtooth_native_decode_stagger = config.enabled and config.enable_native_decode_stagger
         # The engine supplies the number of free logical-batch slots before
         # admission. Direct scheduler callers retain ordinary batch sizing.
         self.sawtooth_available_batches = 1
@@ -52,39 +51,32 @@ class SawtoothAdmission(Eligibility, Handoff, Prefill, Decode):
             and not speculative_config.enable_adaptive_verification
             and not speculative_config.num_speculative_tokens_per_batch_size
         )
-        self.num_spec_tokens = vllm_config.num_speculative_tokens
-        self._balance_plain_decode = (
+        config = SawtoothConfig.from_vllm_config(vllm_config)
+        parallel = self.parallel_config
+        balance = (
             self.sawtooth_native_decode_stagger
-            and speculative_config is None
-            and self.parallel_config.pipeline_parallel_size == 2
-            and self.parallel_config.data_parallel_size == 1
+            and parallel.pipeline_parallel_size == 2
+            and parallel.data_parallel_size == 1
             and self.pcp_world_size > 1
-            and SawtoothConfig.from_vllm_config(vllm_config).enable_round_slot_scheduling
+            and config.enable_round_slot_scheduling
         )
-        self._decode_graph_caps = ()
+        self._balance_plain_decode = balance and speculative_config is None
         self._phase_measured_cost = (
-            self.sawtooth_enabled
+            config.enabled
             and self.sawtooth_spec_prefill_supported
             and getattr(getattr(vllm_config.model_config, "hf_text_config", None), "num_hidden_layers", None) == 40
-            and SawtoothConfig.from_vllm_config(vllm_config).layer_boundaries == (0, 10, 20, 32, 40)
+            and config.layer_boundaries == (0, 10, 20, 32, 40)
         )
-        if self._balance_plain_decode and self.parallel_config.pcp_shard_decode_requests:
+        self._decode_graph_caps = ()
+        if not balance or not parallel.pcp_shard_decode_requests or vllm_config.model_config.enforce_eager:
+            return
+        if self._balance_plain_decode:
             sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
-            if not vllm_config.model_config.enforce_eager:
-                # One query row per request, decoded on one PCP owner.
-                self._decode_graph_caps = tuple(
-                    sorted({min(rows * self.pcp_world_size, self.max_num_running_reqs) for rows in sizes if rows > 0})
-                )
-        elif (
-            self.sawtooth_native_decode_stagger
-            and self.sawtooth_spec_prefill_supported
-            and self.parallel_config.pipeline_parallel_size == 2
-            and self.parallel_config.data_parallel_size == 1
-            and self.pcp_world_size > 1
-            and self.parallel_config.pcp_shard_decode_requests
-            and not vllm_config.model_config.enforce_eager
-            and SawtoothConfig.from_vllm_config(vllm_config).enable_round_slot_scheduling
-        ):
+            # One query row per request, decoded on one PCP owner.
+            self._decode_graph_caps = tuple(
+                sorted({min(rows * self.pcp_world_size, self.max_num_running_reqs) for rows in sizes if rows > 0})
+            )
+        elif self.sawtooth_spec_prefill_supported:
             self._decode_graph_caps = self._spec_decode_graph_caps(vllm_config)
 
     def _sawtooth_admission(self, defer_prefills, token_budget, input_budget):
@@ -128,12 +120,7 @@ class SawtoothAdmission(Eligibility, Handoff, Prefill, Decode):
         admission_trace = get_sawtooth_schedule_trace()
         admission = None
         if self.sawtooth_enabled and admission_trace.enabled:
-            admission = admission_snapshot(
-                self,
-                request_cap,
-                token_budget,
-                defer_prefills,
-            )
+            admission = admission_snapshot(self, request_cap, token_budget, defer_prefills)
         return defer_prefills, request_cap, pair_budget, spec_d_only, pd_hold, admission_trace, admission
 
     def _record_sawtooth_admission(self, scheduler_output, num_scheduled_tokens):

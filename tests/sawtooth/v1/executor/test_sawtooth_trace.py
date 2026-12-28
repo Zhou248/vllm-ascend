@@ -13,9 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
-
-import vllm.v1.executor.multiproc_executor as executor
 from vllm.v1.outputs import AsyncModelRunnerOutput
+
+from vllm_ascend.patch.platform import patch_sawtooth_rpc as executor
 from vllm_ascend.sawtooth.protocol import SawtoothExecution
 from vllm_ascend.sawtooth.trace import SawtoothTrace, TracedOutput
 
@@ -58,9 +58,7 @@ def test_off_rpc_does_not_construct_context(monkeypatch):
     assert worker.async_output_queue.get_nowait() is value
 
 
-def test_async_context_matches_rpc_even_for_repeated_none_outputs(
-    tmp_path, monkeypatch
-):
+def test_async_context_matches_rpc_even_for_repeated_none_outputs(tmp_path, monkeypatch):
     trace = SawtoothTrace(str(tmp_path))
     worker, responses = worker_fixture(monkeypatch, trace)
     result = {"req_ids": ["r"], "sampled_token_ids": [[11]]}
@@ -72,9 +70,7 @@ def test_async_context_matches_rpc_even_for_repeated_none_outputs(
         def get_output(self):
             return result
 
-    worker.worker = SimpleNamespace(
-        execute_model=lambda output: None, sample_tokens=lambda: Sample()
-    )
+    worker.worker = SimpleNamespace(execute_model=lambda output: None, sample_tokens=lambda: Sample())
     for index in range(2):
         command = SawtoothExecution(0, index, 2, index, 0, 1, "plan")
         output = SimpleNamespace(
@@ -94,10 +90,7 @@ def test_async_context_matches_rpc_even_for_repeated_none_outputs(
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(consume).result()
-    expected = [
-        (executor.WorkerProc.ResponseStatus.SUCCESS, value)
-        for value in (None, None, result)
-    ]
+    expected = [(executor.WorkerProc.ResponseStatus.SUCCESS, value) for value in (None, None, result)]
     assert responses == expected
     # Only the unchanged status/output pairs reach the response transport;
     # no envelope or diagnostic CPU context survives serialization.
@@ -108,11 +101,7 @@ def test_async_context_matches_rpc_even_for_repeated_none_outputs(
     queued = [r for r in rows if r["event"] == "worker.handle_output.enter"]
     sent = [r for r in rows if r["event"] == "worker.response_enqueue.exit"]
     assert [r["command_seq"] for r in queued] == [0, 1, 1]
-    assert [r["rpc_method"] for r in queued] == [
-        "execute_model",
-        "execute_model",
-        "sample_tokens",
-    ]
+    assert [r["rpc_method"] for r in queued] == ["execute_model", "execute_model", "sample_tokens"]
     assert [r["rpc_id"] for r in queued] == [r["rpc_id"] for r in sent]
     assert all(a["thread_id"] != b["thread_id"] for a, b in zip(queued, sent))
     copied = [r for r in rows if r["event"] == "worker.get_output.exit"]
@@ -144,9 +133,7 @@ def test_rpc_failure_trace_preserves_failure_response(tmp_path, monkeypatch):
     )
     worker._execute_worker_rpc(("execute_model", (output,), {}, 7))
     worker.enqueue_output(worker.async_output_queue.get_nowait())
-    assert responses == [
-        (executor.WorkerProc.ResponseStatus.FAILURE, "original execute failure")
-    ]
+    assert responses == [(executor.WorkerProc.ResponseStatus.FAILURE, "original execute failure")]
     trace.close()
     (path,) = tmp_path.glob("*.jsonl")
     rows = [json.loads(line) for line in path.read_text().splitlines()]
@@ -159,9 +146,7 @@ def test_rpc_failure_trace_preserves_failure_response(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_get_output_failure_keeps_original_failure_response(
-    tmp_path, monkeypatch, enabled
-):
+def test_get_output_failure_keeps_original_failure_response(tmp_path, monkeypatch, enabled):
     trace = SawtoothTrace(str(tmp_path) if enabled else None)
     worker, responses = worker_fixture(monkeypatch, trace)
 

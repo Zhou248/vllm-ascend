@@ -4,7 +4,6 @@
 from types import SimpleNamespace
 
 import pytest
-
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.engine.input_processor import InputProcessor

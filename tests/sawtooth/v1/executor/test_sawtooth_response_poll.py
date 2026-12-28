@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Single-reader readiness preserves bytes and FIFO until complete responses exist."""
+
 from collections import deque
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-
 from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+
 from vllm_ascend.sawtooth.rpc import FutureWrapper
 
 
@@ -40,14 +41,17 @@ def local_queue(written=0, read=0, overflow=0, socket_ready=False):
     return q
 
 
-@pytest.mark.parametrize('written,read,overflow,socket_ready,expected', [
-    (0, 0, 0, False, False), (1, 1, 0, False, False),
-    (1, 0, 0, False, True), (1, 0, 1, False, False),
-    (1, 0, 1, True, True),
-])
-def test_local_readiness_never_consumes_header_or_advances_cursor(
-    written, read, overflow, socket_ready, expected,
-):
+@pytest.mark.parametrize(
+    "written,read,overflow,socket_ready,expected",
+    [
+        (0, 0, 0, False, False),
+        (1, 1, 0, False, False),
+        (1, 0, 0, False, True),
+        (1, 0, 1, False, False),
+        (1, 0, 1, True, True),
+    ],
+)
+def test_local_readiness_never_consumes_header_or_advances_cursor(written, read, overflow, socket_ready, expected):
     q = local_queue(written, read, overflow, socket_ready)
     before = bytes(q.buffer.meta), bytes(q.buffer.data)
     assert q.is_ready() is expected
@@ -69,7 +73,7 @@ def test_remote_readiness_and_shutdown():
     assert q.is_ready() is False
     assert q.is_ready() is True
     q.shutting_down = True
-    with pytest.raises(RuntimeError, match='cancelled'):
+    with pytest.raises(RuntimeError, match="cancelled"):
         q.is_ready()
 
 
@@ -77,14 +81,16 @@ def test_poll_drains_ready_fifo_only_through_target():
     pending = deque()
     ready = [False, False, True]
     calls = []
+
     def poll(i):
         if not ready[i]:
             return False, None
         calls.append(i)
         return True, i
-    futures = [FutureWrapper(pending, lambda i=i: calls.append(i) or i,
-                             poll_response=lambda i=i: poll(i))
-               for i in range(3)]
+
+    futures = [
+        FutureWrapper(pending, lambda i=i: calls.append(i) or i, poll_response=lambda i=i: poll(i)) for i in range(3)
+    ]
     assert not futures[1].poll()
     assert not calls and len(pending) == 3
     ready[0] = True
@@ -102,9 +108,11 @@ def test_poll_drains_ready_fifo_only_through_target():
 
 def test_poll_preserves_failed_future_and_legacy_blocking_result():
     pending = deque()
-    error = RuntimeError('worker failure')
+    error = RuntimeError("worker failure")
+
     def fail():
         raise error
+
     first = FutureWrapper(pending, fail, poll_response=fail)
     second = FutureWrapper(pending, lambda: 2, response_ready=lambda: False)
     assert first.poll()
@@ -117,6 +125,7 @@ def test_poll_preserves_failed_future_and_legacy_blocking_result():
 
 def polling_executor():
     from .test_sawtooth_all_rank_rpc import executor_fixture
+
     executor, reads = executor_fixture()
     for mq in executor.response_mqs:
         mq.is_ready = lambda mq=mq: bool(mq.items)
@@ -124,8 +133,10 @@ def polling_executor():
 
 
 def test_partial_ranks_are_saved_and_not_read_twice():
-    from .test_sawtooth_all_rank_rpc import output, acknowledgements
     from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    from .test_sawtooth_all_rank_rpc import acknowledgements, output
+
     executor, reads = polling_executor()
     scheduled = output()
     future = executor.execute_model(scheduled, non_block=True)
@@ -143,12 +154,14 @@ def test_partial_ranks_are_saved_and_not_read_twice():
 
 
 def test_partial_poll_then_blocking_result_and_next_rpc():
-    from .test_sawtooth_all_rank_rpc import output, acknowledgements
     from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    from .test_sawtooth_all_rank_rpc import acknowledgements, output
+
     executor, reads = polling_executor()
     scheduled = output()
     first = executor.execute_model(scheduled, non_block=True)
-    second = executor.collective_rpc('check_health', non_block=True)
+    second = executor.collective_rpc("check_health", non_block=True)
     acks = acknowledgements(scheduled.sawtooth_execution)
     executor.response_mqs[0].enqueue((WorkerProc.ResponseStatus.SUCCESS, acks[0]))
     assert not first.poll()
@@ -162,28 +175,29 @@ def test_partial_poll_then_blocking_result_and_next_rpc():
     assert reads == list(range(8)) * 2
 
 
-@pytest.mark.parametrize('method', ['execute_model', 'check_health'])
+@pytest.mark.parametrize("method", ["execute_model", "check_health"])
 def test_rank_failure_does_not_wait_for_absent_peer_or_read_next_rpc(method):
-    from .test_sawtooth_all_rank_rpc import output
     from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    from .test_sawtooth_all_rank_rpc import output
+
     executor, reads = polling_executor()
-    first = executor.collective_rpc(method, args=(output(),) if method == 'execute_model' else (), non_block=True)
+    first = executor.collective_rpc(method, args=(output(),) if method == "execute_model" else (), non_block=True)
     terminal = executor.sample_tokens(None, non_block=True)
-    executor.response_mqs[0].enqueue((WorkerProc.ResponseStatus.FAILURE, 'rank failed'))
-    with pytest.raises(RuntimeError, match='rank failed'):
+    executor.response_mqs[0].enqueue((WorkerProc.ResponseStatus.FAILURE, "rank failed"))
+    with pytest.raises(RuntimeError, match="rank failed"):
         terminal.poll()
     assert first.done()
     assert reads == [0]
-    with pytest.raises(RuntimeError, match='rank failed'):
+    with pytest.raises(RuntimeError, match="rank failed"):
         terminal.result()
     assert reads == [0]
 
 
 def test_target_deadline_expires_behind_old_no_deadline_control():
     executor, reads = polling_executor()
-    old = executor.collective_rpc('check_health', non_block=True)
-    terminal = executor.collective_rpc('sample_tokens', args=(None,), timeout=0,
-                                       unique_reply_rank=4, non_block=True)
+    old = executor.collective_rpc("check_health", non_block=True)
+    terminal = executor.collective_rpc("sample_tokens", args=(None,), timeout=0, unique_reply_rank=4, non_block=True)
     with pytest.raises(TimeoutError):
         terminal.poll()
     assert not reads
@@ -195,15 +209,14 @@ def test_target_deadline_expires_behind_old_no_deadline_control():
 def test_real_shm_readiness_inline_overflow_and_ring_wrap():
     import time
 
-    writer = MessageQueue(n_reader=1, n_local_reader=1,
-                          max_chunk_bytes=128, max_chunks=2)
+    writer = MessageQueue(n_reader=1, n_local_reader=1, max_chunk_bytes=128, max_chunks=2)
     reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
     try:
         writer.wait_until_ready()
         reader.wait_until_ready()
         assert not reader.is_ready()
         for i in range(6):
-            payload = {'i': i, 'data': 'x' * (2048 if i % 2 else 1)}
+            payload = {"i": i, "data": "x" * (2048 if i % 2 else 1)}
             index = reader.current_idx
             writer.enqueue(payload)
             deadline = time.monotonic() + 5

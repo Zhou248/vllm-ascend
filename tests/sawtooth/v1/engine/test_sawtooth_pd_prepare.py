@@ -16,13 +16,7 @@ def output(counts):
 
 
 @pytest.mark.parametrize(
-    "counts",
-    [
-        {"p": 128, "d": 1, "short": 4},
-        {"a": 1, "b": 1},
-        {"p": 100},
-        {f"r{i}": i + 1 for i in range(64)},
-    ],
+    "counts", [{"p": 128, "d": 1, "short": 4}, {"a": 1, "b": 1}, {"p": 100}, {f"r{i}": i + 1 for i in range(64)}]
 )
 def test_early_plan_matches_worker_stable_sort_and_offsets(counts):
     out = output(counts)
@@ -55,9 +49,7 @@ def test_speculative_requests_validate_width_before_reusing_plan():
 
 def test_policy_switches_are_mutually_exclusive_and_strict():
     with pytest.raises(ValueError):
-        SawtoothConfig(
-            enable_single_decode_pad_split=True, enable_native_decode_stagger=True
-        )
+        SawtoothConfig(enable_single_decode_pad_split=True, enable_native_decode_stagger=True)
     for name in ("enable_native_decode_stagger", "enable_pd_cpu_prepare"):
         with pytest.raises(ValueError):
             SawtoothConfig(**{name: "true"})

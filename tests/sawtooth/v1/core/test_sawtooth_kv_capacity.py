@@ -4,7 +4,6 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
-
 from vllm.v1.core import kv_cache_planning as utils
 
 
@@ -19,9 +18,7 @@ def test_aligned_pool_passes_config_to_platform_helper(monkeypatch, override):
     groups = [NS(layer_names=["layer"])]
     builder = Mock()
     monkeypatch.setattr(utils, "get_kv_cache_config_builder", lambda cfg: builder)
-    monkeypatch.setattr(
-        utils, "_project_kv_cache_groups_to_worker", lambda all_groups, specs: groups
-    )
+    monkeypatch.setattr(utils, "_project_kv_cache_groups_to_worker", lambda all_groups, specs: groups)
     calls = []
 
     def pool_bytes(actual_builder, cfg, worker_groups):

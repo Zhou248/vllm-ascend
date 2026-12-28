@@ -39,7 +39,7 @@ def split_decode_output(output, capture_sizes):
         indices = [i for i, rid in enumerate(cached.req_ids) if rid in selected_set]
 
         def take(values):
-            return [values[i] for i in indices] if values else []
+            return [values[i] for i in indices] if values else []  # noqa: B023 - consumed immediately in this iteration
 
         child_cached = replace(
             cached,
@@ -51,7 +51,7 @@ def split_decode_output(output, capture_sizes):
         )
 
         def subset(values):
-            return None if values is None else {k: x for k, x in values.items() if k in selected_set}
+            return None if values is None else {k: x for k, x in values.items() if k in selected_set}  # noqa: B023 - consumed immediately in this iteration
 
         parts.append(
             replace(

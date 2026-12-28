@@ -87,15 +87,7 @@ class Decode:
             return cap
         from vllm_ascend.sawtooth.scheduler.cost import plan as phase_pair_plan
 
-        target = phase_pair_plan(
-            self._decode_graph_caps,
-            pcp,
-            width,
-            n,
-            ready,
-            cap,
-            self._phase_measured_cost,
-        )
+        target = phase_pair_plan(self._decode_graph_caps, pcp, width, n, ready, cap, self._phase_measured_cost)
         if target is None or target >= cap or max(target, n - target) * width > budget:
             return cap
         # No partner spill outside a refill window. Native cadence and
@@ -348,8 +340,7 @@ class Decode:
             eligible += 1
 
         waiting_capacity = max(
-            0,
-            self._sawtooth_worker_limit() - len(self.running) - self.num_waiting_for_streaming_input,
+            0, self._sawtooth_worker_limit() - len(self.running) - self.num_waiting_for_streaming_input
         )
         for queue in (self.kv_holding_waiting, self.waiting):
             if waiting_capacity == 0:

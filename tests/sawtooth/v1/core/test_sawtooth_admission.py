@@ -11,12 +11,12 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
-
 from vllm.lora.request import LoRARequest
 from vllm.v1.request import RequestStatus
 
-from .test_sawtooth_scheduler import result, write_model_config
 from tests.v1.core.utils import create_requests, create_scheduler
+
+from .test_sawtooth_scheduler import result, write_model_config
 
 pytestmark = pytest.mark.cpu_test
 
@@ -44,17 +44,17 @@ def admission_scheduler(tmp_path):
 
 def _tail_engine(admission_scheduler, length, *, capacity=3, max_tokens=1, **kwargs):
     """Real scheduler/KV ownership driven by the engine's lazy FIFO executor."""
-    from ..engine.test_sawtooth_engine import Executor, LazyFuture, make_engine
-    from vllm_ascend.sawtooth.engine import SawtoothEngine
     from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
+
+    from vllm_ascend.sawtooth.engine import SawtoothEngine
+
+    from ..engine.test_sawtooth_engine import Executor, LazyFuture, make_engine
 
     sched = admission_scheduler(max_num_batched_tokens=1024, **kwargs)
     initial, _, _ = make_engine(count=0, capacity=capacity, rounds=2)
     core = initial.core
     core.scheduler = sched
-    core.vllm_config.additional_config["sawtooth_pipeline"][
-        "enable_prefill_chunk_overlap"
-    ] = True
+    core.vllm_config.additional_config["sawtooth_pipeline"]["enable_prefill_chunk_overlap"] = True
 
     class PrefillExecutor(Executor):
         def execute_model(self, output, non_block):
@@ -77,12 +77,8 @@ def _tail_engine(admission_scheduler, length, *, capacity=3, max_tokens=1, **kwa
                 self.responses,
                 lambda: ModelRunnerOutput(
                     req_ids=ids,
-
                     sampled_token_ids=[
-                        [7]
-                        if output.sawtooth_request_steps[rid].produces_sample
-                        else []
-                        for rid in ids
+                        [7] if output.sawtooth_request_steps[rid].produces_sample else [] for rid in ids
                     ],
                     logprobs=None,
                     prompt_logprobs_dict={},
@@ -109,26 +105,15 @@ def _drain_tail_engine(engine, sched):
 
 @pytest.mark.parametrize("arrival_after", [1, 3, 6])
 @pytest.mark.parametrize("balance_pairs", [False, True])
-def test_budget_simulation_prefill_mixed_decode_lifecycle(
-    admission_scheduler, arrival_after, balance_pairs
-):
+def test_budget_simulation_prefill_mixed_decode_lifecycle(admission_scheduler, arrival_after, balance_pairs):
     """Real scheduler/allocator and lazy FIFO: no device or model construction."""
     engine, sched, executor, first = _tail_engine(
-        admission_scheduler,
-        24000,
-        capacity=3,
-        max_tokens=16,
-        max_model_len=32768,
+        admission_scheduler, 24000, capacity=3, max_tokens=16, max_model_len=32768
     )
     sched.max_num_scheduled_tokens = 16384
     sched.scheduler_config.max_num_batched_tokens = 16384
     sched.sawtooth_balance_prefill_pairs = balance_pairs
-    arrivals = create_requests(
-        2,
-        num_tokens=18000,
-        max_tokens=12,
-        req_ids=["late-a", "late-b"],
-    )
+    arrivals = create_requests(2, num_tokens=18000, max_tokens=12, req_ids=["late-a", "late-b"])
     admitted = False
     rows = []
     for tick in range(400):
@@ -145,20 +130,11 @@ def test_budget_simulation_prefill_mixed_decode_lifecycle(
             if not command.is_first_round:
                 continue
             kinds = {
-                rid: "D"
-                if step.token_start >= sched._sawtooth_prefill_lens[rid]
-                else "P"
+                rid: "D" if step.token_start >= sched._sawtooth_prefill_lens[rid] else "P"
                 for rid, step in output.sawtooth_request_steps.items()
             }
             assert sum(output.num_scheduled_tokens.values()) <= 16384
-            rows.append(
-                dict(
-                    tick=tick,
-                    batch=command.batch_id,
-                    tokens=dict(output.num_scheduled_tokens),
-                    kinds=kinds,
-                )
-            )
+            rows.append(dict(tick=tick, batch=command.batch_id, tokens=dict(output.num_scheduled_tokens), kinds=kinds))
         if admitted and not engine and not sched.has_requests():
             break
     else:
@@ -190,11 +166,7 @@ def test_budget_simulation_prefill_mixed_decode_lifecycle(
     print(
         "PD_BUDGET_SIMULATION "
         + json.dumps(
-            dict(
-                arrival_after=arrival_after,
-                batches=rows,
-                commands=[(c.batch_id, c.round_id) for c in commands],
-            )
+            dict(arrival_after=arrival_after, batches=rows, commands=[(c.batch_id, c.round_id) for c in commands])
         )
     )
 
@@ -217,12 +189,8 @@ def test_budget_simulation_prefill_mixed_decode_lifecycle(
         (1, [1]),
     ],
 )
-def test_unpaired_tail_is_two_contiguous_full_model_steps(
-    admission_scheduler, capacity, length, counts
-):
-    engine, sched, executor, request = _tail_engine(
-        admission_scheduler, length, capacity=capacity
-    )
+def test_unpaired_tail_is_two_contiguous_full_model_steps(admission_scheduler, capacity, length, counts):
+    engine, sched, executor, request = _tail_engine(admission_scheduler, length, capacity=capacity)
     _drain_tail_engine(engine, sched)
     heads = [o for o in executor.commands if o.sawtooth_execution.is_first_round]
     assert [o.total_num_scheduled_tokens for o in heads] == counts
@@ -259,9 +227,7 @@ def test_unpaired_tail_is_two_contiguous_full_model_steps(
         assert order.index((cb, 0)) < order.index((ca, 1))
 
 
-def test_tail_with_an_independent_waiting_partner_keeps_its_chunk(
-    admission_scheduler,
-):
+def test_tail_with_an_independent_waiting_partner_keeps_its_chunk(admission_scheduler):
     engine, sched, executor, request = _tail_engine(admission_scheduler, 3072)
     # A and B are admitted and their tails enqueued, but have not retired yet.
     for _ in range(4):
@@ -272,27 +238,20 @@ def test_tail_with_an_independent_waiting_partner_keeps_its_chunk(
     counts = [
         o.num_scheduled_tokens[request.request_id]
         for o in executor.commands
-        if o.sawtooth_execution.is_first_round
-        and request.request_id in o.num_scheduled_tokens
+        if o.sawtooth_execution.is_first_round and request.request_id in o.num_scheduled_tokens
     ]
     assert counts == [1024, 1024, 1024]
 
 
 @pytest.mark.parametrize("admit_second", [False, True])
-def test_split_tail_abort_retains_kv_until_all_admitted_halves_retire(
-    admission_scheduler, admit_second
-):
+def test_split_tail_abort_retains_kv_until_all_admitted_halves_retire(admission_scheduler, admit_second):
     engine, sched, executor, request = _tail_engine(admission_scheduler, 1023)
     engine.step()
     assert executor.commands[0].total_num_scheduled_tokens == 512
     if admit_second:
         engine.step()
         assert executor.commands[1].total_num_scheduled_tokens == 511
-    blocks = [
-        b
-        for group in sched.kv_cache_manager.get_blocks(request.request_id).blocks
-        for b in group
-    ]
+    blocks = [b for group in sched.kv_cache_manager.get_blocks(request.request_id).blocks for b in group]
     sched.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id in sched.requests
     assert all(b.ref_cnt > 0 for b in blocks)
@@ -304,18 +263,12 @@ def test_split_tail_abort_retains_kv_until_all_admitted_halves_retire(
     assert all(b.ref_cnt == 0 for b in blocks)
 
 
-def test_split_halves_share_partial_kv_block_without_reusing_token_slots(
-    admission_scheduler,
-):
+def test_split_halves_share_partial_kv_block_without_reusing_token_slots(admission_scheduler):
     engine, sched, executor, request = _tail_engine(admission_scheduler, 513)
     engine.step()
-    first_blocks = sched.kv_cache_manager.get_blocks(
-        request.request_id
-    ).get_block_ids()[0]
+    first_blocks = sched.kv_cache_manager.get_blocks(request.request_id).get_block_ids()[0]
     engine.step()
-    second_blocks = sched.kv_cache_manager.get_blocks(
-        request.request_id
-    ).get_block_ids()[0]
+    second_blocks = sched.kv_cache_manager.get_blocks(request.request_id).get_block_ids()[0]
     assert second_blocks[: len(first_blocks)] == first_blocks
     a, b = [o.sawtooth_request_steps[request.request_id] for o in executor.commands]
     assert (a.token_start, a.token_end) == (0, 257)
@@ -336,9 +289,7 @@ def test_split_halves_share_partial_kv_block_without_reusing_token_slots(
 
 
 def test_split_tail_does_not_change_following_decode_steps(admission_scheduler):
-    engine, sched, executor, request = _tail_engine(
-        admission_scheduler, 1023, max_tokens=3
-    )
+    engine, sched, executor, request = _tail_engine(admission_scheduler, 1023, max_tokens=3)
     _drain_tail_engine(engine, sched)
     heads = [o for o in executor.commands if o.sawtooth_execution.is_first_round]
     assert [o.total_num_scheduled_tokens for o in heads] == [512, 511, 1, 1]
@@ -346,9 +297,7 @@ def test_split_tail_does_not_change_following_decode_steps(admission_scheduler):
     assert request.num_output_tokens == 3
 
 
-def test_delayed_second_half_is_not_split_again_after_first_retires(
-    admission_scheduler, monkeypatch
-):
+def test_delayed_second_half_is_not_split_again_after_first_retires(admission_scheduler, monkeypatch):
     engine, sched, executor, request = _tail_engine(admission_scheduler, 1023)
     allocate = sched.kv_cache_manager.allocate_slots
 
@@ -364,9 +313,7 @@ def test_delayed_second_half_is_not_split_again_after_first_retires(
     assert request.num_preemptions == 0
 
 
-def test_failed_first_allocation_does_not_commit_a_split_marker(
-    admission_scheduler, monkeypatch
-):
+def test_failed_first_allocation_does_not_commit_a_split_marker(admission_scheduler, monkeypatch):
     engine, sched, executor, request = _tail_engine(admission_scheduler, 1023)
     allocate = sched.kv_cache_manager.allocate_slots
     monkeypatch.setattr(sched.kv_cache_manager, "allocate_slots", lambda *a, **k: None)
@@ -380,30 +327,22 @@ def test_failed_first_allocation_does_not_commit_a_split_marker(
 
 
 @pytest.mark.parametrize("capacity,overlap", [(1, True), (3, False)])
-def test_tail_falls_back_without_two_overlapping_slots(
-    admission_scheduler, capacity, overlap
-):
+def test_tail_falls_back_without_two_overlapping_slots(admission_scheduler, capacity, overlap):
     from vllm_ascend.sawtooth.engine import SawtoothEngine
 
-    engine, sched, executor, _ = _tail_engine(
-        admission_scheduler, 3072, capacity=capacity
-    )
-    engine.core.vllm_config.additional_config["sawtooth_pipeline"][
-        "enable_prefill_chunk_overlap"
-    ] = overlap
+    engine, sched, executor, _ = _tail_engine(admission_scheduler, 3072, capacity=capacity)
+    engine.core.vllm_config.additional_config["sawtooth_pipeline"]["enable_prefill_chunk_overlap"] = overlap
     engine = SawtoothEngine(engine.core)
     _drain_tail_engine(engine, sched)
-    assert [
-        o.total_num_scheduled_tokens
-        for o in executor.commands
-        if o.sawtooth_execution.is_first_round
-    ] == [1024, 1024, 1024]
+    assert [o.total_num_scheduled_tokens for o in executor.commands if o.sawtooth_execution.is_first_round] == [
+        1024,
+        1024,
+        1024,
+    ]
 
 
 @pytest.mark.parametrize("last_rank", [False, True])
-def test_split_tail_reuses_group_dependencies_without_sample_wait(
-    admission_scheduler, last_rank
-):
+def test_split_tail_reuses_group_dependencies_without_sample_wait(admission_scheduler, last_rank):
     from ..worker.test_sawtooth import ready_fixture
 
     engine, sched, executor, _ = _tail_engine(admission_scheduler, 513)
@@ -425,9 +364,7 @@ def test_split_tail_reuses_group_dependencies_without_sample_wait(
     assert not waits and not updates
 
 
-def test_failed_split_submission_does_not_publish_tokens_or_release_kv(
-    admission_scheduler,
-):
+def test_failed_split_submission_does_not_publish_tokens_or_release_kv(admission_scheduler):
     engine, sched, executor, request = _tail_engine(admission_scheduler, 513)
     executor.fail_first = True
     for _ in range(4):
@@ -439,12 +376,8 @@ def test_failed_split_submission_does_not_publish_tokens_or_release_kv(
     assert len(sched.sawtooth_request_ledger.requests[request.request_id].live) == 2
 
 
-@pytest.mark.parametrize(
-    "length,counts", [(3072, [1024, 1024]), (4096, [1024, 1024, 1024])]
-)
-def test_even_tail_stays_whole_after_an_earlier_chunk_completed_alone(
-    admission_scheduler, length, counts
-):
+@pytest.mark.parametrize("length,counts", [(3072, [1024, 1024]), (4096, [1024, 1024, 1024])])
+def test_even_tail_stays_whole_after_an_earlier_chunk_completed_alone(admission_scheduler, length, counts):
     engine, sched, executor, request = _tail_engine(admission_scheduler, length)
     # An earlier chunk completed alone, e.g. before another slot became usable.
     first = sched.schedule()
@@ -453,34 +386,23 @@ def test_even_tail_stays_whole_after_an_earlier_chunk_completed_alone(
     sched.sawtooth_mark_tail_enqueued(first)
     sched.update_from_output(first, result(first, sample=False))
     _drain_tail_engine(engine, sched)
-    assert [
-        o.total_num_scheduled_tokens
-        for o in executor.commands
-        if o.sawtooth_execution.is_first_round
-    ] == counts
+    assert [o.total_num_scheduled_tokens for o in executor.commands if o.sawtooth_execution.is_first_round] == counts
     assert request.num_output_tokens == 1
 
 
-def test_waiting_request_without_an_admission_slot_is_not_a_partner(
-    admission_scheduler,
-):
-    engine, sched, executor, request = _tail_engine(
-        admission_scheduler, 513, max_num_seqs=1
-    )
+def test_waiting_request_without_an_admission_slot_is_not_a_partner(admission_scheduler):
+    engine, sched, executor, request = _tail_engine(admission_scheduler, 513, max_num_seqs=1)
     (waiting,) = create_requests(1, num_tokens=512, max_tokens=1, req_ids=["waiting"])
     sched.add_request(waiting)
     _drain_tail_engine(engine, sched)
     assert [
         o.num_scheduled_tokens[request.request_id]
         for o in executor.commands
-        if o.sawtooth_execution.is_first_round
-        and request.request_id in o.num_scheduled_tokens
+        if o.sawtooth_execution.is_first_round and request.request_id in o.num_scheduled_tokens
     ] == [257, 256]
 
 
-def test_tail_partner_keeps_original_batch_packing_during_refill(
-    admission_scheduler,
-):
+def test_tail_partner_keeps_original_batch_packing_during_refill(admission_scheduler):
     engine, sched, executor, _ = _tail_engine(admission_scheduler, 2048, capacity=2)
     for _ in range(4):
         engine.step()
@@ -489,22 +411,14 @@ def test_tail_partner_keeps_original_batch_packing_during_refill(
         (request,) = create_requests(1, num_tokens=length, max_tokens=1, req_ids=[rid])
         sched.add_request(request)
     _drain_tail_engine(engine, sched)
-    heads = [
-        o
-        for o in executor.commands
-        if o.sawtooth_execution.is_first_round and "0" not in o.num_scheduled_tokens
-    ]
+    heads = [o for o in executor.commands if o.sawtooth_execution.is_first_round and "0" not in o.num_scheduled_tokens]
     assert [o.num_scheduled_tokens for o in heads] == [{"E": 513, "F": 511}]
 
 
 @pytest.mark.parametrize("refill", [False, True])
 @pytest.mark.parametrize("tail_split", [False, True])
-def test_many_short_prefills_preserve_original_request_caps(
-    admission_scheduler, refill, tail_split
-):
-    engine, sched, executor, _ = _tail_engine(
-        admission_scheduler, 2048 if refill else 8, capacity=2, max_num_seqs=64
-    )
+def test_many_short_prefills_preserve_original_request_caps(admission_scheduler, refill, tail_split):
+    engine, sched, executor, _ = _tail_engine(admission_scheduler, 2048 if refill else 8, capacity=2, max_num_seqs=64)
     if not tail_split:
         sched._sawtooth_split_tail_tokens = lambda req, start, count, scheduled: count
     if refill:
@@ -514,18 +428,14 @@ def test_many_short_prefills_preserve_original_request_caps(
     else:
         count = 63
     for request in create_requests(
-        count,
-        num_tokens=8,
-        max_tokens=1,
-        req_ids=[f"short-{index}" for index in range(count)],
+        count, num_tokens=8, max_tokens=1, req_ids=[f"short-{index}" for index in range(count)]
     ):
         sched.add_request(request)
     _drain_tail_engine(engine, sched)
     cohorts = [
         o.num_scheduled_tokens
         for o in executor.commands
-        if o.sawtooth_execution.is_first_round
-        and (not refill or "0" not in o.num_scheduled_tokens)
+        if o.sawtooth_execution.is_first_round and (not refill or "0" not in o.num_scheduled_tokens)
     ]
     assert [len(c) for c in cohorts] == ([63, 1] if refill else [32, 32])
     assert all(set(c.values()) == {8} for c in cohorts)
@@ -539,9 +449,7 @@ def _admit_wave(sched, slots):
     return outputs
 
 
-def test_prompt_successor_keeps_disjoint_token_leases_before_first_tail(
-    admission_scheduler,
-):
+def test_prompt_successor_keeps_disjoint_token_leases_before_first_tail(admission_scheduler):
     sched = admission_scheduler(max_num_seqs=1)
     sched.sawtooth_request_ledger.allow_prefill_overlap = True
     (request,) = create_requests(1, num_tokens=12288)
@@ -555,12 +463,7 @@ def test_prompt_successor_keeps_disjoint_token_leases_before_first_tail(
     assert second.total_num_scheduled_tokens == 2048
     a = first.sawtooth_request_steps[request.request_id]
     b = second.sawtooth_request_steps[request.request_id]
-    assert (a.token_start, a.token_end, b.token_start, b.token_end) == (
-        0,
-        10240,
-        10240,
-        12288,
-    )
+    assert (a.token_start, a.token_end, b.token_start, b.token_end) == (0, 10240, 10240, 12288)
     assert not a.produces_sample and b.produces_sample
     assert request.num_in_flight_tokens == 12288
     assert not sched.sawtooth_can_schedule(request)
@@ -568,20 +471,14 @@ def test_prompt_successor_keeps_disjoint_token_leases_before_first_tail(
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("waiting_count", [0, 64])
-def test_decode_cohorts_fill_slots_even_with_a_full_running_set(
-    admission_scheduler, async_scheduling, waiting_count
-):
+def test_decode_cohorts_fill_slots_even_with_a_full_running_set(admission_scheduler, async_scheduling, waiting_count):
     sched = admission_scheduler(max_num_seqs=64, async_scheduling=async_scheduling)
     requests = create_requests(64, num_tokens=8)
     for request in requests:
         sched.add_request(request)
     prefill = sched.schedule()
     sched.update_from_output(prefill, result(prefill))
-    for request in create_requests(
-        waiting_count,
-        num_tokens=8,
-        req_ids=[f"waiting-{i}" for i in range(waiting_count)],
-    ):
+    for request in create_requests(waiting_count, num_tokens=8, req_ids=[f"waiting-{i}" for i in range(waiting_count)]):
         sched.add_request(request)
 
     outputs = _admit_wave(sched, 4)
@@ -592,21 +489,14 @@ def test_decode_cohorts_fill_slots_even_with_a_full_running_set(
     assert len(sched.waiting) == waiting_count
 
 
-def test_prefill_keeps_10240_token_chunk_while_short_requests_fill_other_slots(
-    admission_scheduler,
-):
+def test_prefill_keeps_10240_token_chunk_while_short_requests_fill_other_slots(admission_scheduler):
     sched = admission_scheduler(max_num_seqs=4)
     lengths = [12288, 3, 5, 7]
     for index, length in enumerate(lengths):
         (request,) = create_requests(1, num_tokens=length, req_ids=[str(index)])
         sched.add_request(request)
     outputs = _admit_wave(sched, 4)
-    assert [output.total_num_scheduled_tokens for output in outputs] == [
-        10240,
-        3,
-        5,
-        7,
-    ]
+    assert [output.total_num_scheduled_tokens for output in outputs] == [10240, 3, 5, 7]
     assert all(len(output.num_scheduled_tokens) == 1 for output in outputs)
     assert sched.requests["0"].is_prefill_chunk
 
@@ -617,9 +507,7 @@ def test_running_decode_and_waiting_prefill_share_remaining_budget(admission_sch
         sched.add_request(request)
     prefill = sched.schedule()
     sched.update_from_output(prefill, result(prefill))
-    for request in create_requests(
-        6, num_tokens=16, req_ids=[f"new-{i}" for i in range(6)]
-    ):
+    for request in create_requests(6, num_tokens=16, req_ids=[f"new-{i}" for i in range(6)]):
         sched.add_request(request)
     first, second = _admit_wave(sched, 2)
     assert len(first.num_scheduled_tokens) == 8
@@ -653,9 +541,7 @@ def test_ready_kv_holding_waiters_count_toward_cohort_size(admission_scheduler):
     assert [len(output.num_scheduled_tokens) for output in outputs] == [2] * 4
 
 
-def test_lora_skip_does_not_consume_successful_admission_capacity(
-    admission_scheduler,
-):
+def test_lora_skip_does_not_consume_successful_admission_capacity(admission_scheduler):
     sched = admission_scheduler(max_num_seqs=8)
     sched.lora_config = SimpleNamespace(max_loras=1)
     requests = create_requests(5, num_tokens=8)
@@ -699,9 +585,7 @@ def test_feature_off_preserves_original_admission(admission_scheduler):
 
 
 @pytest.mark.parametrize("defer_decode", [False, True])
-def test_pending_decode_does_not_block_ready_prompt_chunk(
-    admission_scheduler, defer_decode
-):
+def test_pending_decode_does_not_block_ready_prompt_chunk(admission_scheduler, defer_decode):
     sched = admission_scheduler(max_num_seqs=4, max_model_len=32768)
     sched.sawtooth_request_ledger.allow_prefill_overlap = True
     sched.sawtooth_allow_early_admission = True
@@ -738,9 +622,7 @@ def test_ready_decode_is_not_filtered_by_prefill_policy(admission_scheduler):
 
 
 @pytest.mark.parametrize("blocked", [False, True])
-def test_prefill_opportunity_excludes_known_blocked_waiters(
-    admission_scheduler, blocked
-):
+def test_prefill_opportunity_excludes_known_blocked_waiters(admission_scheduler, blocked):
     sched = admission_scheduler(max_num_seqs=4)
     (request,) = create_requests(1, num_tokens=32)
     sched.add_request(request)
@@ -749,9 +631,7 @@ def test_prefill_opportunity_excludes_known_blocked_waiters(
     assert sched.sawtooth_has_prefill_candidate(require_eligible=True) == (not blocked)
 
 
-def test_prefill_opportunity_excludes_waiter_without_running_capacity(
-    admission_scheduler,
-):
+def test_prefill_opportunity_excludes_waiter_without_running_capacity(admission_scheduler):
     sched = admission_scheduler(max_num_seqs=1)
     (running,) = create_requests(1, num_tokens=32, max_tokens=16)
     sched.add_request(running)
@@ -766,9 +646,7 @@ def test_prefill_opportunity_excludes_waiter_without_running_capacity(
 
 @pytest.mark.parametrize("capacity", [2, 3])
 @pytest.mark.parametrize("count,expected", [(1, 1), (3, 2), (4, 2), (5, 3)])
-def test_pure_decode_refill_preserves_independent_request_cohorts(
-    admission_scheduler, count, expected, capacity
-):
+def test_pure_decode_refill_preserves_independent_request_cohorts(admission_scheduler, count, expected, capacity):
     sched = admission_scheduler(max_num_seqs=8)
     sched.sawtooth_pipeline_capacity = capacity
     requests = create_requests(count, num_tokens=8, max_tokens=32)
@@ -806,9 +684,7 @@ def test_pure_decode_cohorts_keep_advancing_across_refills(admission_scheduler):
             counts[request_id] += 1
         refill = sched.schedule()
         assert len(refill.num_scheduled_tokens) == 2
-        assert set(refill.num_scheduled_tokens).isdisjoint(
-            pending[0].num_scheduled_tokens
-        )
+        assert set(refill.num_scheduled_tokens).isdisjoint(pending[0].num_scheduled_tokens)
         pending.append(refill)
     assert set(counts.values()) == {6}
 
@@ -842,9 +718,7 @@ def test_third_slot_admits_successor_before_old_results_retire(admission_schedul
         assert step.token_start == first.sawtooth_request_steps[rid].token_end
 
 
-def test_short_tail_fills_remaining_budget_before_final_tail_split(
-    admission_scheduler, tmp_path
-):
+def test_short_tail_fills_remaining_budget_before_final_tail_split(admission_scheduler, tmp_path):
     config_path = tmp_path / "config.json"
     config = json.loads(config_path.read_text())
     config["max_position_embeddings"] = 131072
@@ -863,11 +737,7 @@ def test_short_tail_fills_remaining_budget_before_final_tail_split(
     (partner,) = create_requests(1, num_tokens=65619, max_tokens=1, req_ids=["partner"])
     sched.add_request(partner)
     _drain_tail_engine(engine, sched)
-    heads = [
-        o.num_scheduled_tokens
-        for o in executor.commands
-        if o.sawtooth_execution.is_first_round
-    ]
+    heads = [o.num_scheduled_tokens for o in executor.commands if o.sawtooth_execution.is_first_round]
     assert {request.request_id: 4179, "partner": 6061} in heads
     assert heads[-2:] == [{"partner": 4179}, {"partner": 4179}]
     assert sum(sum(h.values()) for h in heads) == 2 * 65619
@@ -889,11 +759,7 @@ def test_two_50k_prefills_pack_boundary_before_splitting_unpaired_tail(
         return admission_scheduler(**kwargs)
 
     engine, sched, executor, request = _tail_engine(
-        configured,
-        51200,
-        capacity=capacity,
-        max_model_len=131072,
-        num_blocks=20000,
+        configured, 51200, capacity=capacity, max_model_len=131072, num_blocks=20000
     )
     for _ in range(arrival_step):
         engine.step()
@@ -922,9 +788,7 @@ def test_two_50k_prefills_pack_boundary_before_splitting_unpaired_tail(
 
 
 @pytest.mark.parametrize("limits", [{"max_num_seqs": 1}, {"num_blocks": 3500}])
-def test_prefill_tail_packing_preserves_resource_admission(
-    admission_scheduler, tmp_path, limits
-):
+def test_prefill_tail_packing_preserves_resource_admission(admission_scheduler, tmp_path, limits):
     config_path = tmp_path / "config.json"
     config = json.loads(config_path.read_text())
     config["max_position_embeddings"] = 131072
@@ -935,9 +799,7 @@ def test_prefill_tail_packing_preserves_resource_admission(
         kwargs.update(limits)
         return admission_scheduler(**kwargs)
 
-    engine, sched, executor, request = _tail_engine(
-        configured, 51200, capacity=3, max_model_len=131072
-    )
+    engine, sched, executor, request = _tail_engine(configured, 51200, capacity=3, max_model_len=131072)
     for _ in range(5):
         engine.step()
     (partner,) = create_requests(1, num_tokens=51200, max_tokens=1, req_ids=["partner"])
@@ -947,18 +809,14 @@ def test_prefill_tail_packing_preserves_resource_admission(
     assert all(o.total_num_scheduled_tokens <= 20480 for o in heads)
     assert all(len(o.num_scheduled_tokens) == 1 for o in heads)
     for req in (request, partner):
-        assert (
-            sum(o.num_scheduled_tokens.get(req.request_id, 0) for o in heads) == 51200
-        )
+        assert sum(o.num_scheduled_tokens.get(req.request_id, 0) for o in heads) == 51200
         assert req.num_output_tokens == 1
         assert req.num_in_flight_tokens == 0
         assert req.request_id not in sched.requests
 
 
 @pytest.mark.parametrize("max_tokens", [1, 4])
-def test_prefill_boundary_reuses_only_a_finishing_requests_kv(
-    admission_scheduler, tmp_path, max_tokens
-):
+def test_prefill_boundary_reuses_only_a_finishing_requests_kv(admission_scheduler, tmp_path, max_tokens):
     config_path = tmp_path / "config.json"
     config = json.loads(config_path.read_text())
     config["max_position_embeddings"] = 131072
@@ -969,20 +827,13 @@ def test_prefill_boundary_reuses_only_a_finishing_requests_kv(
         return admission_scheduler(**kwargs)
 
     engine, sched, executor, request = _tail_engine(
-        configured,
-        51200,
-        capacity=3,
-        max_tokens=max_tokens,
-        max_model_len=131072,
-        num_blocks=4000,
+        configured, 51200, capacity=3, max_tokens=max_tokens, max_model_len=131072, num_blocks=4000
     )
     sched.scheduler_reserve_full_isl = True
     # Arrive after the first pair tails, before the next head.
     while len(executor.commands) < 4:
         engine.step()
-    (partner,) = create_requests(
-        1, num_tokens=51200, max_tokens=max_tokens, req_ids=["partner"]
-    )
+    (partner,) = create_requests(1, num_tokens=51200, max_tokens=max_tokens, req_ids=["partner"])
     sched.add_request(partner)
     _drain_tail_engine(engine, sched)
     heads = [o for o in executor.commands if o.sawtooth_execution.is_first_round]
@@ -1003,16 +854,10 @@ def test_prefill_boundary_reuses_only_a_finishing_requests_kv(
 
 @pytest.mark.parametrize("capacity", [2, 3])
 @pytest.mark.parametrize("max_tokens,num_blocks", [(1, 270), (1, 250), (4, 270)])
-def test_next_prefill_head_overlaps_a_full_finishing_batch(
-    admission_scheduler, capacity, max_tokens, num_blocks
-):
+def test_next_prefill_head_overlaps_a_full_finishing_batch(admission_scheduler, capacity, max_tokens, num_blocks):
     # Only A's full prompt + B's first chunk fit. B must enter before A retires.
     engine, sched, executor, request = _tail_engine(
-        admission_scheduler,
-        3072,
-        capacity=capacity,
-        num_blocks=num_blocks,
-        max_tokens=max_tokens,
+        admission_scheduler, 3072, capacity=capacity, num_blocks=num_blocks, max_tokens=max_tokens
     )
     sched.scheduler_reserve_full_isl = True
     for _ in range(20):
@@ -1021,8 +866,7 @@ def test_next_prefill_head_overlaps_a_full_finishing_batch(
             (
                 o
                 for o in executor.commands
-                if o.sawtooth_execution.is_first_round
-                and o.sawtooth_request_steps[request.request_id].produces_sample
+                if o.sawtooth_execution.is_first_round and o.sawtooth_request_steps[request.request_id].produces_sample
             ),
             None,
         )
@@ -1036,9 +880,7 @@ def test_next_prefill_head_overlaps_a_full_finishing_batch(
     admitted = False
     for _ in range(20):
         engine.step()
-        heads = [
-            o for o in executor.commands[before:] if o.sawtooth_execution.is_first_round
-        ]
+        heads = [o for o in executor.commands[before:] if o.sawtooth_execution.is_first_round]
         if any(o.num_scheduled_tokens == {"partner": 1024} for o in heads):
             admitted = request.num_output_tokens == 0
             break
@@ -1080,11 +922,7 @@ def test_only_unpaired_final_full_batch_splits(admission_scheduler, tmp_path, le
     heads = [o for o in executor.commands if o.sawtooth_execution.is_first_round]
     totals = [o.total_num_scheduled_tokens for o in heads]
     # 60k x 2 already pairs all six full batches. 50k/70k end with a lone batch.
-    expected = (
-        [20480] * (length // 10240 - 1) + [10240, 10240]
-        if length != 61440
-        else [20480] * 6
-    )
+    expected = [20480] * (length // 10240 - 1) + [10240, 10240] if length != 61440 else [20480] * 6
     assert totals == expected
     assert sum(totals) == length * 2
     for req in (request, partner):
@@ -1096,9 +934,7 @@ def test_only_unpaired_final_full_batch_splits(admission_scheduler, tmp_path, le
 
 
 @pytest.mark.parametrize("warmup_length", [1, 3072])
-def test_tail_parity_resets_between_drained_request_groups(
-    admission_scheduler, warmup_length
-):
+def test_tail_parity_resets_between_drained_request_groups(admission_scheduler, warmup_length):
     engine, sched, executor, _ = _tail_engine(admission_scheduler, warmup_length)
     _drain_tail_engine(engine, sched)
     executor.commands.clear()
@@ -1111,9 +947,7 @@ def test_tail_parity_resets_between_drained_request_groups(
 
 
 @pytest.mark.parametrize("arrival_step", [0, 1, 2, 3, 4])
-def test_two_three_chunk_prompts_keep_six_full_batches(
-    admission_scheduler, arrival_step
-):
+def test_two_three_chunk_prompts_keep_six_full_batches(admission_scheduler, arrival_step):
     engine, sched, executor, request = _tail_engine(admission_scheduler, 3072)
     for _ in range(arrival_step):
         engine.step()
@@ -1137,9 +971,7 @@ def test_two_three_chunk_prompts_keep_six_full_batches(
     ],
 )
 @pytest.mark.parametrize("request_count", [1, 2])
-def test_mbt10k_pairs_heads_and_splits_only_unpaired_tail(
-    admission_scheduler, tmp_path, length, counts, request_count
-):
+def test_mbt10k_pairs_heads_and_splits_only_unpaired_tail(admission_scheduler, tmp_path, length, counts, request_count):
     config_path = tmp_path / "config.json"
     config = json.loads(config_path.read_text())
     config["max_position_embeddings"] = 131072
@@ -1150,16 +982,10 @@ def test_mbt10k_pairs_heads_and_splits_only_unpaired_tail(
         return admission_scheduler(**kwargs)
 
     engine, sched, executor, request = _tail_engine(
-        configured,
-        length // request_count,
-        capacity=3,
-        max_model_len=131072,
-        num_blocks=10000,
+        configured, length // request_count, capacity=3, max_model_len=131072, num_blocks=10000
     )
     if request_count == 2:
-        (partner,) = create_requests(
-            1, num_tokens=length // 2, max_tokens=1, req_ids=["B"]
-        )
+        (partner,) = create_requests(1, num_tokens=length // 2, max_tokens=1, req_ids=["B"])
         sched.add_request(partner)
     peak_live = _drain_tail_engine(engine, sched)
     assert engine.capacity == 3
@@ -1173,22 +999,14 @@ def test_mbt10k_pairs_heads_and_splits_only_unpaired_tail(
     assert request.num_output_tokens == 1
     # With three live slots, preserve pairs of heads before their tails.
     # Exact token counts alone cannot prove the final two heads are paired.
-    commands = [
-        (o.sawtooth_execution.batch_id, o.sawtooth_execution.round_id)
-        for o in executor.commands
-    ]
+    commands = [(o.sawtooth_execution.batch_id, o.sawtooth_execution.round_id) for o in executor.commands]
     expected = [
-        (batch, round_id)
-        for first in range(0, len(counts), 2)
-        for round_id in range(2)
-        for batch in (first, first + 1)
+        (batch, round_id) for first in range(0, len(counts), 2) for round_id in range(2) for batch in (first, first + 1)
     ]
     assert commands == expected
 
 
-def _balanced_engine(
-    admission_scheduler, tmp_path, length, *, mbt=16384, capacity=3, **kwargs
-):
+def _balanced_engine(admission_scheduler, tmp_path, length, *, mbt=16384, capacity=3, **kwargs):
     config_path = tmp_path / "config.json"
     config = json.loads(config_path.read_text())
     config["max_position_embeddings"] = 262144
@@ -1212,13 +1030,9 @@ def _balanced_engine(
 
 @pytest.mark.parametrize("prefill_history", [0, 1])
 @pytest.mark.parametrize("prompt_first", [False, True])
-def test_pd_pair_balances_prompt_tail_with_newly_ready_decodes(
-    admission_scheduler, prefill_history, prompt_first
-):
+def test_pd_pair_balances_prompt_tail_with_newly_ready_decodes(admission_scheduler, prefill_history, prompt_first):
     """Reproduce 16383P+1D / 10P+3D without inventing future D tokens."""
-    sched = admission_scheduler(
-        max_num_batched_tokens=16384, max_model_len=32768, num_blocks=10000
-    )
+    sched = admission_scheduler(max_num_batched_tokens=16384, max_model_len=32768, num_blocks=10000)
     decodes = create_requests(4, num_tokens=8, max_tokens=8)
     for request in decodes:
         sched.add_request(request)
@@ -1238,10 +1052,7 @@ def test_pd_pair_balances_prompt_tail_with_newly_ready_decodes(
     sched.sawtooth_split_prefill_tail = True
     sched.sawtooth_pair_head = True
     first = sched.schedule()
-    assert first.num_scheduled_tokens == {
-        decodes[0].request_id: 1,
-        prompt.request_id: 8197,
-    }
+    assert first.num_scheduled_tokens == {decodes[0].request_id: 1, prompt.request_id: 8197}
     sched.sawtooth_mark_head_enqueued(first)
     if prompt_first:
         sched.running.remove(prompt)
@@ -1249,18 +1060,10 @@ def test_pd_pair_balances_prompt_tail_with_newly_ready_decodes(
     sched.sawtooth_pair_head = False
     sched.sawtooth_split_prefill_tail = False
     second = sched.schedule()
-    assert second.num_scheduled_tokens == {
-        **{r.request_id: 1 for r in decodes[1:]},
-        prompt.request_id: 8196,
-    }
+    assert second.num_scheduled_tokens == {**{r.request_id: 1 for r in decodes[1:]}, prompt.request_id: 8196}
     a = first.sawtooth_request_steps[prompt.request_id]
     b = second.sawtooth_request_steps[prompt.request_id]
-    assert (a.token_start, a.token_end, b.token_start, b.token_end) == (
-        0,
-        8197,
-        8197,
-        16393,
-    )
+    assert (a.token_start, a.token_end, b.token_start, b.token_end) == (0, 8197, 8197, 16393)
     assert not a.produces_sample and b.produces_sample
     assert b.predecessor == a.key
 
@@ -1293,12 +1096,8 @@ def test_pd_pair_second_head_leaves_room_for_ready_decode(admission_scheduler):
 
 
 @pytest.mark.parametrize("num_decodes", [1, 8])
-def test_pd_pair_prefill_budget_does_not_cap_ready_decodes(
-    admission_scheduler, num_decodes
-):
-    sched = admission_scheduler(
-        max_num_batched_tokens=64, max_model_len=256, max_num_seqs=32
-    )
+def test_pd_pair_prefill_budget_does_not_cap_ready_decodes(admission_scheduler, num_decodes):
+    sched = admission_scheduler(max_num_batched_tokens=64, max_model_len=256, max_num_seqs=32)
     decodes = create_requests(num_decodes, num_tokens=8, max_tokens=8)
     for request in decodes:
         sched.add_request(request)
@@ -1313,10 +1112,7 @@ def test_pd_pair_prefill_budget_does_not_cap_ready_decodes(
     sched.sawtooth_split_prefill_tail = True
     sched.sawtooth_pair_head = True
     first = sched.schedule()
-    assert first.num_scheduled_tokens == {
-        **{r.request_id: 1 for r in decodes},
-        prompt.request_id: 1,
-    }
+    assert first.num_scheduled_tokens == {**{r.request_id: 1 for r in decodes}, prompt.request_id: 1}
 
 
 @pytest.mark.parametrize("capacity", [2, 3])
@@ -1335,12 +1131,8 @@ def test_pd_pair_prefill_budget_does_not_cap_ready_decodes(
         (1, [1]),
     ],
 )
-def test_pair_balance_real_scheduler_single_request(
-    admission_scheduler, tmp_path, capacity, length, expected
-):
-    engine, sched, executor, request = _balanced_engine(
-        admission_scheduler, tmp_path, length, capacity=capacity
-    )
+def test_pair_balance_real_scheduler_single_request(admission_scheduler, tmp_path, capacity, length, expected):
+    engine, sched, executor, request = _balanced_engine(admission_scheduler, tmp_path, length, capacity=capacity)
     _drain_tail_engine(engine, sched)
     heads = [o for o in executor.commands if o.sawtooth_execution.is_first_round]
     assert [o.total_num_scheduled_tokens for o in heads] == expected
@@ -1353,10 +1145,7 @@ def test_pair_balance_real_scheduler_single_request(
     assert end == length
     assert request.num_output_tokens == 1
     assert request.num_in_flight_tokens == 0
-    order = [
-        (o.sawtooth_execution.batch_id, o.sawtooth_execution.round_id)
-        for o in executor.commands
-    ]
+    order = [(o.sawtooth_execution.batch_id, o.sawtooth_execution.round_id) for o in executor.commands]
     for a, other in zip(heads[::2], heads[1::2]):
         aid = a.sawtooth_execution.batch_id
         bid = other.sawtooth_execution.batch_id
@@ -1366,9 +1155,7 @@ def test_pair_balance_real_scheduler_single_request(
 
 
 def test_pair_balance_waiting_small_partner_is_included(admission_scheduler, tmp_path):
-    engine, sched, executor, request = _balanced_engine(
-        admission_scheduler, tmp_path, 16384
-    )
+    engine, sched, executor, request = _balanced_engine(admission_scheduler, tmp_path, 16384)
     (other,) = create_requests(1, num_tokens=2048, max_tokens=1, req_ids=["B"])
     sched.add_request(other)
     _drain_tail_engine(engine, sched)
@@ -1380,12 +1167,8 @@ def test_pair_balance_waiting_small_partner_is_included(admission_scheduler, tmp
     assert request.num_output_tokens == other.num_output_tokens == 1
 
 
-def test_pair_balance_late_arrival_keeps_reserved_second_budget(
-    admission_scheduler, tmp_path
-):
-    engine, sched, executor, request = _balanced_engine(
-        admission_scheduler, tmp_path, 16467
-    )
+def test_pair_balance_late_arrival_keeps_reserved_second_budget(admission_scheduler, tmp_path):
+    engine, sched, executor, request = _balanced_engine(admission_scheduler, tmp_path, 16467)
     engine.step()
     (other,) = create_requests(1, num_tokens=32768, max_tokens=1, req_ids=["B"])
     sched.add_request(other)
@@ -1405,26 +1188,14 @@ def test_pair_balance_late_arrival_keeps_reserved_second_budget(
         (10240, 65536, [10240] * 6 + [2048, 2048]),
     ],
 )
-def test_pair_balance_preserves_full_pairs_mbt10k(
-    admission_scheduler, tmp_path, mbt, length, expected
-):
-    engine, sched, executor, _ = _balanced_engine(
-        admission_scheduler, tmp_path, length, mbt=mbt
-    )
+def test_pair_balance_preserves_full_pairs_mbt10k(admission_scheduler, tmp_path, mbt, length, expected):
+    engine, sched, executor, _ = _balanced_engine(admission_scheduler, tmp_path, length, mbt=mbt)
     _drain_tail_engine(engine, sched)
-    assert [
-        o.total_num_scheduled_tokens
-        for o in executor.commands
-        if o.sawtooth_execution.is_first_round
-    ] == expected
+    assert [o.total_num_scheduled_tokens for o in executor.commands if o.sawtooth_execution.is_first_round] == expected
 
 
-def test_pair_balance_uses_actual_prefix_hit_remaining_tokens(
-    admission_scheduler, tmp_path
-):
-    engine, sched, executor, _ = _balanced_engine(
-        admission_scheduler, tmp_path, 114689, enable_prefix_caching=True
-    )
+def test_pair_balance_uses_actual_prefix_hit_remaining_tokens(admission_scheduler, tmp_path):
+    engine, sched, executor, _ = _balanced_engine(admission_scheduler, tmp_path, 114689, enable_prefix_caching=True)
     _drain_tail_engine(engine, sched)
     executor.commands.clear()
     (request,) = create_requests(1, num_tokens=131155, max_tokens=1, req_ids=["hit"])
@@ -1434,18 +1205,11 @@ def test_pair_balance_uses_actual_prefix_hit_remaining_tokens(
     heads = [o for o in executor.commands if o.sawtooth_execution.is_first_round]
     assert [o.total_num_scheduled_tokens for o in heads] == [8234, 8233]
     a, b = [o.sawtooth_request_steps["hit"] for o in heads]
-    assert (a.token_start, a.token_end, b.token_start, b.token_end) == (
-        114688,
-        122922,
-        122922,
-        131155,
-    )
+    assert (a.token_start, a.token_end, b.token_start, b.token_end) == (114688, 122922, 122922, 131155)
 
 
 def test_pair_balance_does_not_count_kv_blocked_waiter(admission_scheduler, tmp_path):
-    engine, sched, executor, request = _balanced_engine(
-        admission_scheduler, tmp_path, 16467, num_blocks=2200
-    )
+    engine, sched, executor, request = _balanced_engine(admission_scheduler, tmp_path, 16467, num_blocks=2200)
     sched.scheduler_reserve_full_isl = True
     (other,) = create_requests(1, num_tokens=32768, max_tokens=1, req_ids=["B"])
     sched.add_request(other)
@@ -1457,12 +1221,8 @@ def test_pair_balance_does_not_count_kv_blocked_waiter(admission_scheduler, tmp_
     assert sched.kv_cache_manager.block_pool.get_num_free_blocks() == 2199
 
 
-def test_pair_balance_failed_allocation_can_retry_without_consuming_plan(
-    admission_scheduler, tmp_path, monkeypatch
-):
-    engine, sched, executor, request = _balanced_engine(
-        admission_scheduler, tmp_path, 16467
-    )
+def test_pair_balance_failed_allocation_can_retry_without_consuming_plan(admission_scheduler, tmp_path, monkeypatch):
+    engine, sched, executor, request = _balanced_engine(admission_scheduler, tmp_path, 16467)
     allocate = sched.kv_cache_manager.allocate_slots
     monkeypatch.setattr(sched.kv_cache_manager, "allocate_slots", lambda *a, **k: None)
     engine.step()
@@ -1471,29 +1231,20 @@ def test_pair_balance_failed_allocation_can_retry_without_consuming_plan(
     assert sched._sawtooth_pair_next_budget is None
     monkeypatch.setattr(sched.kv_cache_manager, "allocate_slots", allocate)
     _drain_tail_engine(engine, sched)
-    assert [
-        o.total_num_scheduled_tokens
-        for o in executor.commands
-        if o.sawtooth_execution.is_first_round
-    ] == [8234, 8233]
+    assert [o.total_num_scheduled_tokens for o in executor.commands if o.sawtooth_execution.is_first_round] == [
+        8234,
+        8233,
+    ]
     assert request.num_output_tokens == 1
 
 
 @pytest.mark.parametrize("admit_second", [False, True])
-def test_pair_balance_abort_keeps_inflight_kv_and_resets_next_wave(
-    admission_scheduler, tmp_path, admit_second
-):
-    engine, sched, executor, request = _balanced_engine(
-        admission_scheduler, tmp_path, 16467
-    )
+def test_pair_balance_abort_keeps_inflight_kv_and_resets_next_wave(admission_scheduler, tmp_path, admit_second):
+    engine, sched, executor, request = _balanced_engine(admission_scheduler, tmp_path, 16467)
     engine.step()
     if admit_second:
         engine.step()
-    blocks = [
-        b
-        for group in sched.kv_cache_manager.get_blocks(request.request_id).blocks
-        for b in group
-    ]
+    blocks = [b for group in sched.kv_cache_manager.get_blocks(request.request_id).blocks for b in group]
     sched.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert all(b.ref_cnt > 0 for b in blocks)
     _drain_tail_engine(engine, sched)
@@ -1503,17 +1254,14 @@ def test_pair_balance_abort_keeps_inflight_kv_and_resets_next_wave(
     (other,) = create_requests(1, num_tokens=18432, max_tokens=1, req_ids=["B"])
     sched.add_request(other)
     _drain_tail_engine(engine, sched)
-    assert [
-        o.total_num_scheduled_tokens
-        for o in executor.commands
-        if o.sawtooth_execution.is_first_round
-    ] == [9216, 9216]
+    assert [o.total_num_scheduled_tokens for o in executor.commands if o.sawtooth_execution.is_first_round] == [
+        9216,
+        9216,
+    ]
 
 
 def test_pair_balance_does_not_change_decode_steps(admission_scheduler, tmp_path):
-    engine, sched, executor, request = _balanced_engine(
-        admission_scheduler, tmp_path, 16467, max_tokens=3
-    )
+    engine, sched, executor, request = _balanced_engine(admission_scheduler, tmp_path, 16467, max_tokens=3)
     _drain_tail_engine(engine, sched)
     heads = [o for o in executor.commands if o.sawtooth_execution.is_first_round]
     assert [o.total_num_scheduled_tokens for o in heads] == [8234, 8233, 1, 1]
@@ -1541,17 +1289,10 @@ def test_pair_balance_configuration_reaches_engine(admission_scheduler, tmp_path
 
 
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
-def test_pair_balance_matches_waiting_queue_order(
-    admission_scheduler, tmp_path, policy
-):
-    from vllm.v1.core.sched.request_queue import (
-        SchedulingPolicy,
-        create_request_queue,
-    )
+def test_pair_balance_matches_waiting_queue_order(admission_scheduler, tmp_path, policy):
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 
-    engine, sched, executor, request = _balanced_engine(
-        admission_scheduler, tmp_path, 32768
-    )
+    engine, sched, executor, request = _balanced_engine(admission_scheduler, tmp_path, 32768)
     sched.max_num_running_reqs = 1
     sched.max_num_active_reqs = 1
     sched.policy = SchedulingPolicy(policy)
@@ -1574,12 +1315,8 @@ def test_pair_balance_matches_waiting_queue_order(
     ]
 
 
-def test_pair_balance_lookahead_does_not_emit_cache_events(
-    admission_scheduler, tmp_path, monkeypatch
-):
-    engine, sched, _, _ = _balanced_engine(
-        admission_scheduler, tmp_path, 1025, enable_prefix_caching=True
-    )
+def test_pair_balance_lookahead_does_not_emit_cache_events(admission_scheduler, tmp_path, monkeypatch):
+    engine, sched, _, _ = _balanced_engine(admission_scheduler, tmp_path, 1025, enable_prefix_caching=True)
     _drain_tail_engine(engine, sched)
     (request,) = create_requests(1, num_tokens=17491, max_tokens=1, req_ids=["hit"])
     request.kv_cache_report_mode = "full"
@@ -1587,11 +1324,7 @@ def test_pair_balance_lookahead_does_not_emit_cache_events(
     manager = sched.kv_cache_manager
     manager.enable_kv_cache_events = True
     events = []
-    monkeypatch.setattr(
-        manager.coordinator,
-        "emit_cached_block_events",
-        lambda *args: events.append(args),
-    )
+    monkeypatch.setattr(manager.coordinator, "emit_cached_block_events", lambda *args: events.append(args))
     sched.sawtooth_split_prefill_tail = True
     assert sched._sawtooth_pair_budget(16384) == 8234
     assert events == []
@@ -1600,19 +1333,13 @@ def test_pair_balance_lookahead_does_not_emit_cache_events(
     assert len(events) == 1
 
 
-def test_pair_balance_trims_retained_hits_for_kv_estimate(
-    admission_scheduler, tmp_path, monkeypatch
-):
-    engine, sched, _, request = _balanced_engine(
-        admission_scheduler, tmp_path, 16483, enable_prefix_caching=True
-    )
+def test_pair_balance_trims_retained_hits_for_kv_estimate(admission_scheduler, tmp_path, monkeypatch):
+    engine, sched, _, request = _balanced_engine(admission_scheduler, tmp_path, 16483, enable_prefix_caching=True)
     manager = sched.kv_cache_manager
     sched.sawtooth_request_ledger.allow_prefill_overlap = True
     manager.retained_hit_group_ids = {0}
     blocks = [manager.block_pool.null_block] * 4
-    monkeypatch.setattr(
-        manager.coordinator, "find_longest_cache_hit", lambda *args: ((blocks,), 16, 48)
-    )
+    monkeypatch.setattr(manager.coordinator, "find_longest_cache_hit", lambda *args: ((blocks,), 16, 48))
     estimate = manager.coordinator.get_num_blocks_to_allocate
     seen = []
 
@@ -1628,12 +1355,8 @@ def test_pair_balance_trims_retained_hits_for_kv_estimate(
 
 
 @pytest.mark.parametrize("length", [49152, 65536, 65536 + 2490])
-def test_pair_overlap_submits_second_head_before_previous_tail_retirement(
-    admission_scheduler, tmp_path, length
-):
-    engine, sched, executor, request = _balanced_engine(
-        admission_scheduler, tmp_path, length, capacity=3
-    )
+def test_pair_overlap_submits_second_head_before_previous_tail_retirement(admission_scheduler, tmp_path, length):
+    engine, sched, executor, request = _balanced_engine(admission_scheduler, tmp_path, length, capacity=3)
     admissions = []
     original = executor.execute_model
 
@@ -1652,12 +1375,8 @@ def test_pair_overlap_submits_second_head_before_previous_tail_retirement(
     assert request.num_output_tokens == 1
 
 
-def test_pair_overlap_late_request_keeps_already_submitted_tail_immutable(
-    admission_scheduler, tmp_path
-):
-    engine, sched, executor, request = _balanced_engine(
-        admission_scheduler, tmp_path, 49152, capacity=3
-    )
+def test_pair_overlap_late_request_keeps_already_submitted_tail_immutable(admission_scheduler, tmp_path):
+    engine, sched, executor, request = _balanced_engine(admission_scheduler, tmp_path, 49152, capacity=3)
     for _ in range(5):
         engine.step()
     submitted = deepcopy(executor.commands)
@@ -1687,41 +1406,20 @@ def test_pair_overlap_late_request_keeps_already_submitted_tail_immutable(
 
 def _hybrid_partial_kv_scheduler(admission_scheduler, prompt_count=2):
     import torch
-
     from vllm.v1.core.kv_cache_manager import KVCacheManager
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheConfig,
-        KVCacheGroupSpec,
-        SlidingWindowSpec,
-    )
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, SlidingWindowSpec
 
-    s = admission_scheduler(
-        max_num_batched_tokens=49152, max_model_len=32768, num_blocks=56000
-    )
+    s = admission_scheduler(max_num_batched_tokens=49152, max_model_len=32768, num_blocks=56000)
     # Match startup log: group sizes (128,4096,32,32,2,8).
     # Tensor head dimensions do not affect block allocation counts.
-    specs = [
-        FullAttentionSpec(
-            block_size=b, num_kv_heads=1, head_size=1, dtype=torch.float32
-        )
-        for b in [128, 4096]
-    ] + [
-        SlidingWindowSpec(
-            block_size=b,
-            num_kv_heads=1,
-            head_size=1,
-            dtype=torch.float32,
-            sliding_window=w,
-        )
+    specs = [FullAttentionSpec(block_size=b, num_kv_heads=1, head_size=1, dtype=torch.float32) for b in [128, 4096]] + [
+        SlidingWindowSpec(block_size=b, num_kv_heads=1, head_size=1, dtype=torch.float32, sliding_window=w)
         for b, w in [(32, 128), (32, 128), (2, 8), (8, 128)]
     ]
     cfg = KVCacheConfig(
         num_blocks=56000,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec([f"g{i}"], spec) for i, spec in enumerate(specs)
-        ],
+        kv_cache_groups=[KVCacheGroupSpec([f"g{i}"], spec) for i, spec in enumerate(specs)],
     )
     s.kv_cache_manager = KVCacheManager(
         cfg,
@@ -1733,9 +1431,7 @@ def _hybrid_partial_kv_scheduler(admission_scheduler, prompt_count=2):
         pcp_world_size=4,
         log_stats=True,
     )
-    decodes = create_requests(
-        2, num_tokens=24576, max_tokens=256, req_ids=["D_ready", "D_pending"]
-    )
+    decodes = create_requests(2, num_tokens=24576, max_tokens=256, req_ids=["D_ready", "D_pending"])
     for r in decodes:
         s.add_request(r)
     warm = s.schedule()
@@ -1755,10 +1451,7 @@ def _hybrid_partial_kv_scheduler(admission_scheduler, prompt_count=2):
     s.sawtooth_split_prefill_tail = True
     s.sawtooth_pair_head = True
     prompts = create_requests(
-        prompt_count,
-        num_tokens=24576,
-        max_tokens=256,
-        req_ids=[f"P_{chr(65 + i)}" for i in range(prompt_count)],
+        prompt_count, num_tokens=24576, max_tokens=256, req_ids=[f"P_{chr(65 + i)}" for i in range(prompt_count)]
     )
     for r in prompts:
         s.add_request(r)
@@ -1776,13 +1469,9 @@ def _enable_partial_kv_admission(s):
 
 
 @pytest.mark.parametrize("blocks,expected", [(2051, 16384), (2001, 16000)])
-def test_partial_waiter_contributes_real_capacity(
-    admission_scheduler, blocks, expected
-):
+def test_partial_waiter_contributes_real_capacity(admission_scheduler, blocks, expected):
     s = _enable_partial_kv_admission(
-        admission_scheduler(
-            max_num_batched_tokens=16384, max_model_len=32768, num_blocks=blocks
-        )
+        admission_scheduler(max_num_batched_tokens=16384, max_model_len=32768, num_blocks=blocks)
     )
     for r in create_requests(2, num_tokens=24576, max_tokens=4, req_ids=["A", "B"]):
         s.add_request(r)
@@ -1800,12 +1489,7 @@ def test_partial_waiter_contributes_real_capacity(
 
 def test_chunk_admission_finishes_prefill_and_decode(admission_scheduler):
     e, s, executor, a = _tail_engine(
-        admission_scheduler,
-        24576,
-        capacity=3,
-        max_tokens=4,
-        max_model_len=32768,
-        num_blocks=2051,
+        admission_scheduler, 24576, capacity=3, max_tokens=4, max_model_len=32768, num_blocks=2051
     )
     _enable_partial_kv_admission(s)
     s.max_num_scheduled_tokens = 16384
@@ -1837,9 +1521,7 @@ def test_ready_decode_reclaim_precedes_pair_budget(admission_scheduler):
 @pytest.mark.parametrize("blocks,expected", [(1, 0), (2, 8), (2001, 12288)])
 def test_full_reservation_and_empty_capacity(admission_scheduler, blocks, expected):
     s = _enable_partial_kv_admission(
-        admission_scheduler(
-            max_num_batched_tokens=16384, max_model_len=32768, num_blocks=blocks
-        )
+        admission_scheduler(max_num_batched_tokens=16384, max_model_len=32768, num_blocks=blocks)
     )
     s.scheduler_reserve_full_isl = blocks == 2001
     for r in create_requests(2, num_tokens=24576, max_tokens=4, req_ids=["A", "B"]):
@@ -1850,19 +1532,10 @@ def test_full_reservation_and_empty_capacity(admission_scheduler, blocks, expect
 
 @pytest.mark.parametrize("decode_count", [1, 4, 32])
 @pytest.mark.parametrize("ready_partner_decodes", [0, 2])
-def test_decode_pair_head_defers_late_prompt_to_next_pair(
-    admission_scheduler, decode_count, ready_partner_decodes
-):
+def test_decode_pair_head_defers_late_prompt_to_next_pair(admission_scheduler, decode_count, ready_partner_decodes):
     """A D head accepts only ready D; P starts the next pair without losing KV."""
-    sched = admission_scheduler(
-        max_num_batched_tokens=16384,
-        max_model_len=32768,
-        num_blocks=10000,
-        max_num_seqs=64,
-    )
-    decodes = create_requests(
-        decode_count + ready_partner_decodes, num_tokens=8, max_tokens=16
-    )
+    sched = admission_scheduler(max_num_batched_tokens=16384, max_model_len=32768, num_blocks=10000, max_num_seqs=64)
+    decodes = create_requests(decode_count + ready_partner_decodes, num_tokens=8, max_tokens=16)
     for request in decodes:
         sched.add_request(request)
     warm = sched.schedule()
@@ -1889,9 +1562,7 @@ def test_decode_pair_head_defers_late_prompt_to_next_pair(
     sched.sawtooth_defer_dependent_decode = True
     free_blocks = sched.kv_cache_manager.block_pool.get_num_free_blocks()
     second = sched.schedule()
-    assert second.num_scheduled_tokens == {
-        request.request_id: 1 for request in decodes[decode_count:]
-    }
+    assert second.num_scheduled_tokens == {request.request_id: 1 for request in decodes[decode_count:]}
     assert prompt.num_computed_tokens == prompt.num_in_flight_tokens == 0
     assert prompt in sched.waiting
     assert prompt.request_id not in sched.sawtooth_request_ledger.requests
@@ -1909,9 +1580,7 @@ def test_decode_pair_head_defers_late_prompt_to_next_pair(
 
 def test_decode_empty_partner_closes_pair_and_prefill_drains(admission_scheduler):
     """Skipping a D partner must not admit P in that pair or strand its tokens."""
-    engine, sched, executor, first = _tail_engine(
-        admission_scheduler, 8, capacity=3, max_tokens=8, max_model_len=32768
-    )
+    engine, sched, executor, first = _tail_engine(admission_scheduler, 8, capacity=3, max_tokens=8, max_model_len=32768)
     sched.max_num_scheduled_tokens = 16384
     sched.scheduler_config.max_num_batched_tokens = 16384
     sched.sawtooth_balance_prefill_pairs = True
@@ -1947,13 +1616,9 @@ def test_decode_empty_partner_closes_pair_and_prefill_drains(admission_scheduler
     prompt_steps = [
         output.sawtooth_request_steps[prompt.request_id]
         for output in executor.commands
-        if output.sawtooth_execution.is_first_round
-        and prompt.request_id in output.sawtooth_request_steps
+        if output.sawtooth_execution.is_first_round and prompt.request_id in output.sawtooth_request_steps
     ]
-    assert [(step.token_start, step.token_end) for step in prompt_steps] == [
-        (0, 8192),
-        (8192, 16384),
-    ]
+    assert [(step.token_start, step.token_end) for step in prompt_steps] == [(0, 8192), (8192, 16384)]
     assert first.num_output_tokens == 8
     assert prompt.num_output_tokens == 1
     assert not sched.sawtooth_request_ledger.requests

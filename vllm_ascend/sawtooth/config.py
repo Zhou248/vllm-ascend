@@ -154,24 +154,12 @@ class StagePlan:
             )
         stages = tuple(
             StageSpec(
-                g,
-                g % pipeline_size,
-                g // pipeline_size,
-                boundaries[g],
-                boundaries[g + 1],
-                g == 0,
-                g == groups - 1,
+                g, g % pipeline_size, g // pipeline_size, boundaries[g], boundaries[g + 1], g == 0, g == groups - 1
             )
             for g in range(groups)
         )
         identity = json.dumps([1, pipeline_size, config.virtual_size, boundaries], separators=(",", ":"))
-        return cls(
-            config,
-            num_layers,
-            pipeline_size,
-            stages,
-            sha256(identity.encode()).hexdigest()[:16],
-        )
+        return cls(config, num_layers, pipeline_size, stages, sha256(identity.encode()).hexdigest()[:16])
 
     @property
     def virtual_size(self) -> int:
@@ -234,10 +222,7 @@ def validate_sawtooth_capabilities(vllm_config: Any, platform_config: Any = None
         if getattr(spec, "enable_adaptive_verification", False):
             unsupported.append("DSpark adaptive verification")
     parallel = vllm_config.parallel_config
-    for field, label in (
-        ("data_parallel_size", "data parallelism"),
-        ("decode_context_parallel_size", "DCP"),
-    ):
+    for field, label in (("data_parallel_size", "data parallelism"), ("decode_context_parallel_size", "DCP")):
         if getattr(parallel, field, 1) > 1:
             unsupported.append(label)
     if getattr(parallel, "prefill_context_parallel_size", 1) > 1 and (

@@ -84,7 +84,10 @@ import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa
 
-# Validate the early binding before using the shared scheduler/worker contracts.
-from vllm_ascend.patch.sawtooth.patch_sawtooth import verify_loaded as _verify_sawtooth
 
-_verify_sawtooth()
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.34.0"):
+    import vllm_ascend.patch.worker.patch_sawtooth_models  # noqa: F401,E402
+    import vllm_ascend.patch.worker.patch_sawtooth_runner  # noqa: F401,E402
+    import vllm_ascend.patch.worker.patch_sawtooth_transport  # noqa: F401,E402

@@ -67,11 +67,7 @@ class SawtoothRequestStep:
             and actual_start >= prefill_end
         ):
             raise RuntimeError("Unsafe async speculative input position")
-        return replace(
-            self,
-            token_start=actual_start,
-            token_end=actual_start + self.token_end - self.token_start,
-        )
+        return replace(self, token_start=actual_start, token_end=actual_start + self.token_end - self.token_start)
 
     def follows(self, previous: "SawtoothRequestStep") -> bool:
         """Allow only the verified suffix rollback of the exact predecessor."""
@@ -171,15 +167,7 @@ class SawtoothRequestLedger:
         return state is not None and state.tail_split
 
     def admit(
-        self,
-        request_id,
-        start,
-        count,
-        produces_sample,
-        *,
-        split_tail=False,
-        num_speculative_tokens=0,
-        async_spec=False,
+        self, request_id, start, count, produces_sample, *, split_tail=False, num_speculative_tokens=0, async_spec=False
     ):
         if not 0 <= num_speculative_tokens < count:
             raise ValueError("Speculative lease must include a non-draft token")

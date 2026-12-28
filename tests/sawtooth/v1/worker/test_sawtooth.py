@@ -6,24 +6,18 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 from vllm.sequence import IntermediateTensors
-from vllm_ascend.sawtooth.protocol import SawtoothRequestStep
+
 from vllm_ascend.sawtooth.pp_handler import KeyedPPHandler, copy_stage_inputs
+from vllm_ascend.sawtooth.protocol import SawtoothRequestStep
 
 
 def test_raw_stage_rows_restore_into_a_larger_graph_bucket():
     buffers = IntermediateTensors(
-        {
-            "hidden": torch.full((8, 2), 99.0),
-            "tokens": torch.full((8,), 99, dtype=torch.int32),
-        }
+        {"hidden": torch.full((8, 2), 99.0), "tokens": torch.full((8,), 99, dtype=torch.int32)}
     )
     incoming = IntermediateTensors(
-        {
-            "hidden": torch.arange(6.0).view(3, 2),
-            "tokens": torch.tensor([2, 4, 6], dtype=torch.int32),
-        }
+        {"hidden": torch.arange(6.0).view(3, 2), "tokens": torch.tensor([2, 4, 6], dtype=torch.int32)}
     )
     restored = copy_stage_inputs(buffers, incoming, 4)
     for name, source in incoming.tensors.items():
@@ -35,9 +29,7 @@ def test_raw_stage_rows_restore_into_a_larger_graph_bucket():
 def test_payload_cannot_exceed_its_graph_bucket():
     with pytest.raises(ValueError, match="does not match"):
         copy_stage_inputs(
-            IntermediateTensors({"hidden": torch.zeros(8, 2)}),
-            IntermediateTensors({"hidden": torch.zeros(5, 2)}),
-            4,
+            IntermediateTensors({"hidden": torch.zeros(8, 2)}), IntermediateTensors({"hidden": torch.zeros(5, 2)}), 4
         )
 
 
@@ -47,10 +39,7 @@ def test_sample_consumption_uses_request_identity_not_virtual_round_count():
             self.queue = deque([None, None])
 
         def receive(self, batch, recv_drafts=False):
-            self.queue[-1] = SimpleNamespace(
-                request_id=batch.req_ids[0],
-                event=SimpleNamespace(query=lambda: False),
-            )
+            self.queue[-1] = SimpleNamespace(request_id=batch.req_ids[0], event=SimpleNamespace(query=lambda: False))
             return True
 
         def get_prev_sampled_outputs(self):
@@ -82,17 +71,14 @@ def ready_fixture(*, last=False):
         queue=deque(),
         is_last_rank=last,
         main_stream=SimpleNamespace(
-            record_event=lambda: SimpleNamespace(query=lambda: False),
-            wait_event=lambda event: waits.append(event),
+            record_event=lambda: SimpleNamespace(query=lambda: False), wait_event=lambda event: waits.append(event)
         ),
     )
 
     def receive(batch, recv_drafts=False):
         native.queue[-1] = SimpleNamespace(
             req_ids=batch.req_ids,
-            need_sampled_mask=[
-                handler.sample_steps[r].produces_sample for r in batch.req_ids
-            ],
+            need_sampled_mask=[handler.sample_steps[r].produces_sample for r in batch.req_ids],
             event=SimpleNamespace(query=lambda: False),
         )
         return True
@@ -101,19 +87,12 @@ def ready_fixture(*, last=False):
 
     def previous():
         slot = native.queue.popleft()
-        return {
-            "producer": tuple(
-                rid
-                for rid, sampled in zip(slot.req_ids, slot.need_sampled_mask)
-                if sampled
-            )
-        }
+        return {"producer": tuple(rid for rid, sampled in zip(slot.req_ids, slot.need_sampled_mask) if sampled)}
 
     native.get_prev_sampled_outputs = previous
     handler = KeyedPPHandler(native)
     runner = SimpleNamespace(
-        req_states=SimpleNamespace(draft_tokens=None),
-        postprocess_sampled=lambda **out: updates.append(out["producer"]),
+        req_states=SimpleNamespace(draft_tokens=None), postprocess_sampled=lambda **out: updates.append(out["producer"])
     )
     return handler, runner, waits, updates
 
@@ -165,9 +144,7 @@ def test_prefill_overlap_cannot_skip_same_group_predecessor():
 def publish(handler, runner, batch_id, steps):
     handler.begin_batch(batch_id, steps, runner, steps)
     handler.sample_steps = steps
-    if not handler.native.is_last_rank and any(
-        s.produces_sample for s in steps.values()
-    ):
+    if not handler.native.is_last_rank and any(s.produces_sample for s in steps.values()):
         handler.receive(SimpleNamespace(req_ids=list(steps)))
     handler.complete_sample()
 
@@ -199,7 +176,6 @@ def test_unsampled_prefill_uses_local_state_event_without_receive(last):
 
 def test_real_native_unsampled_receive_does_not_accumulate_empty_pending():
     import numpy as np
-
     from vllm.v1.worker.gpu.pp_utils import PPHandler
 
     handler, runner, _, updates = ready_fixture()
@@ -233,9 +209,7 @@ def test_successor_cannot_guess_sample_dependencies_from_request_id(wrong):
     handler, runner, _, _ = ready_fixture()
     if wrong != "missing":
         publish(handler, runner, 0, {"A": request_step("A", 0)})
-    step = request_step(
-        "A", 2 if wrong == "step" else 1, generation=int(wrong == "generation")
-    )
+    step = request_step("A", 2 if wrong == "step" else 1, generation=int(wrong == "generation"))
     with pytest.raises(RuntimeError, match="exact sawtooth"):
         handler.begin_batch(1, ["A"], runner, {"A": step})
 
@@ -262,15 +236,7 @@ def test_last_rank_dependency_does_not_postprocess_samples_twice():
 @pytest.mark.parametrize("next_b_sampled", [False, True])
 def test_no_sample_row_can_advance_while_a_peer_row_still_needs_tokens(next_b_sampled):
     handler, runner, _, updates = ready_fixture()
-    publish(
-        handler,
-        runner,
-        0,
-        {
-            "A": request_step("A", 0),
-            "B": request_step("B", 0, sampled=False),
-        },
-    )
+    publish(handler, runner, 0, {"A": request_step("A", 0), "B": request_step("B", 0, sampled=False)})
     assert handler.pending[0][0] == ("A",)
     publish(handler, runner, 1, {"B": request_step("B", 1, sampled=next_b_sampled)})
     assert not updates
@@ -286,7 +252,6 @@ def test_no_sample_row_can_advance_while_a_peer_row_still_needs_tokens(next_b_sa
 @pytest.mark.parametrize("with_decode", [False, True])
 def test_terminal_prefill_needs_no_sample_writeback(with_decode):
     import numpy as np
-
     from vllm.v1.worker.gpu.pp_utils import PPHandler, compute_need_sampled_mask
 
     handler, runner, _, updates = ready_fixture()
@@ -310,9 +275,7 @@ def test_terminal_prefill_needs_no_sample_writeback(with_decode):
         def masked_receive(input_batch, recv_drafts=False):
             assert not recv_drafts
             result = receive(input_batch)
-            handler.native.queue[-1].need_sampled_mask = compute_need_sampled_mask(
-                input_batch
-            )
+            handler.native.queue[-1].need_sampled_mask = compute_need_sampled_mask(input_batch)
             return result
 
         handler.native.receive = masked_receive
@@ -340,6 +303,7 @@ def test_nonterminal_sample_still_requires_token_receive():
     handler.sample_steps = steps
     with pytest.raises(RuntimeError, match="no pending token receive"):
         handler.complete_sample()
+
 
 @pytest.mark.parametrize("rejected", [0, 3, 7])
 def test_virtual_group_accepts_exact_predecessor_after_draft_rejection(rejected):

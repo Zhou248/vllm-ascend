@@ -86,10 +86,7 @@ class SawtoothTrace:
         try:
             yield
         except BaseException as error:
-            self.emit(
-                name + ".exit",
-                dict(fields, status="error", error_type=type(error).__name__),
-            )
+            self.emit(name + ".exit", dict(fields, status="error", error_type=type(error).__name__))
             raise
         else:
             self.emit(name + ".exit", dict(fields, status="ok"))
@@ -102,11 +99,7 @@ class SawtoothTrace:
                 if self._file is not None:
                     self._write(
                         "trace.summary",
-                        {
-                            "written_events": self.events,
-                            "dropped_events": self.dropped,
-                            "write_errors": self.errors,
-                        },
+                        {"written_events": self.events, "dropped_events": self.dropped, "write_errors": self.errors},
                     )
                     self._file.close()
                     self._file = None
