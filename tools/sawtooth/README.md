@@ -1,11 +1,10 @@
-# Sawtooth PP on A5 with vLLM 0.34.0
+# Sawtooth PP on A5 with stock vLLM 0.34.0
 
-This is an opt-in port of the two-repository DeepSeek V4.1 Flash 1214 baseline.
-The stock vLLM checkout and installation remain read-only. The adapter set
-still changes the behavior of 17 vLLM modules in a **private runtime**.
-This is not a stock-plugin-only implementation. The patch format lets us
-review the insertion points without copying large upstream functions into
-the Ascend repository. Only use the matching package and runtime together.
+The Ascend package owns the policies, the execution code and an opt-in import
+adapter. The service runs directly against the installed vLLM package. There
+is no generated vLLM directory, source edit, Git invocation or installation
+step at startup. The adapter still **changes 17 vLLM modules in memory**.
+Use it only with the reviewed revision and the matching Ascend backend.
 
 ## Versions
 
@@ -15,43 +14,72 @@ the Ascend repository. Only use the matching package and runtime together.
 | vLLM behavior reference | 5b5fb0591b2721d2cf87932edd26b6555dff8fb8 |
 | vLLM-Ascend reference | 5894bc168cd630e31272d3ae35123e641bde1215 |
 
-## Prepare
+## Activation and rollback
 
-Use a built vLLM installation, an ABI-compatible Ascend build and the original
-CANN environment. Run in the Ascend repository. Select a fresh absolute directory
-on a filesystem visible at the same path to all worker processes.
-
-```bash
-ASCEND_ROOT=$PWD
-RUNTIME=/path/to/new-runtime
-python tools/sawtooth/prepare.py --source /path/to/stock/vllm --target "$RUNTIME"
-python tools/sawtooth/check_cpu.py "$RUNTIME"
-python tools/sawtooth/verify_baseline.py /path/to/reference-repo "$RUNTIME"
-```
-
-The input directory contains the package's __init__.py. Git is required to apply
-the reviewed hunks. The builder checks input and output hashes for every touched
-module. It does not authenticate an entire checkout. A wheel that does not ship
-the source files, a different release, and the former patched vLLM are unsuitable.
-There is no write to the original checkout, interpreter-wide startup hook,
-or service-time generation. Make sure build artifacts such as the Ascend custom
-ops are available alongside the selected backend.
-
-## Launch and rollback
-
-Start in a clean working directory outside either source checkout. Scope
-the following environment to one service (including spawned children).
+Use the usual compiled Ascend extension and a stock vLLM with Python source
+files. Start in a clean directory. For a checkout with editable installs,
+point ASCEND_ROOT at the vllm-ascend repository. For a wheel, use the directory
+containing the vllm_ascend package. Restrict this environment to the service.
 
 ```bash
-cd "$RUNTIME"
-PYTHONPATH="$RUNTIME:$ASCEND_ROOT${PYTHONPATH:+:$PYTHONPATH}" bash /path/to/baseline-launch.sh
+ASCEND_ROOT=/path/to/vllm-ascend
+HOOK="$ASCEND_ROOT/vllm_ascend/patch/sawtooth"
+PYTHONPATH="$HOOK:$ASCEND_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    bash /path/to/your-sawtooth-service.sh
 ```
 
-Keep any previous Engram registration guard first if required. Verify the
-loaded package paths before measuring. Use the original unmodified pair of
-packages and the original launch command in a fresh process for rollback.
-Never change packages under a running engine. For a stock-native control, use
-the isolated upstream installation without the runtime or these custom options.
+Keep the service's existing model, PP options and
+`additional_config.sawtooth_pipeline.enabled=true`. The script must preserve
+the supplied path for the parent and all children. Avoid adding the hook to
+a system-wide path. If a service already owns sitecustomize.py (e.g. a local
+Engram initialization guard), leave its directory first and call the
+following from that file before importing vLLM. Python runs only the first
+sitecustomize module it finds. The explicit failure is important because
+Python can otherwise log an exception and proceed with an incomplete start.
+
+```python
+try:
+    from patch_sawtooth import install
+
+    install()
+except Exception as exc:
+    raise SystemExit(f"Cannot activate Ascend sawtooth: {exc}") from exc
+```
+
+To run native PP, omit the hook and disable sawtooth in a fresh process. The
+hook is process-wide even if a particular request or config uses native PP.
+To roll back an experiment completely, start the previous service with its
+original packages and launch command. Do not hot-swap an active engine.
+
+## How the adapter works
+
+The CLI can import config, model or RPC modules before platform and worker
+patch initialization. Early registration prevents classes and aliases already
+held by other modules from diverging. Import-time patching also preserves the
+original scheduling loop and its local safety checks without maintaining
+another copy of Scheduler.schedule. Both Ascend patch entry points verify
+loaded modules. AscendConfig rejects an enabled service missing registration.
+
+The loader validates each original SHA-256, exact hunk offsets and context,
+and the adapted SHA-256 before publishing the finder. CRLF is normalized to LF.
+The finder delegates every unlisted module to ordinary Python import. Only
+the selected modules compile from memory, ignoring stale bytecode. Their
+original file paths remain valid for traceback locations. Python linecache
+is populated with the adapted lines, but external editors still show the
+original files. Do not use a previously patched input or a sourceless wheel.
+The manifest checks only the target files, not the entire installation.
+
+## Validation
+
+Run these from vllm-ascend, outside the service environment. The full suite
+requires the original upstream tests directory and the corresponding Python
+dependencies. Use a local reference checkout only for the AST comparison.
+
+```bash
+python tools/sawtooth/check_cpu.py /path/to/stock-repo
+python tools/sawtooth/check_cpu.py --full /path/to/stock-repo
+python tools/sawtooth/verify_baseline.py /path/to/reference-repo /path/to/stock-repo
+```
 
 ## Ownership and review boundaries
 
@@ -60,14 +88,14 @@ the isolated upstream installation without the runtime or these custom options.
   graph and draft code stays in its original backend modules.
 * scheduler/eligibility.py, prefill.py, handoff.py, decode.py and cost.py
   implement eligibility, tail budgets, phase handoff, graph caps and scoring.
-  admission.py composes them. The private adapters keep the original scheduling
+  admission.py composes them. The import adapters keep the original scheduling
   loop and its in-loop safety checks, including preemption, rollback and release.
 * engine.py owns logical batches, slots and the submit/retire sequence.
   protocol.py owns request identity, generation and ledger updates.
   rpc.py matches FIFO responses and validates all physical ranks.
 * pp_handler.py, input_plan.py, transport_config.py, decode_split.py and
   trace.py cover sample matching, row plans, transport, splitting and diagnostics.
-* tools/sawtooth/v034 contains version-specific integration points. Review the
+* vllm_ascend/patch/sawtooth/v034 contains version-specific integration points. Review the
   patch, not a regenerated copy of the entire upstream package. Never reuse the
   version hashes for a different upstream implementation.
 * Tests in tests/sawtooth include upstream fixture-dependent tests. The portable

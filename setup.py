@@ -496,6 +496,7 @@ setup(
     ],
     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
     package_data={
+        "vllm_ascend.patch.sawtooth": ["v034/sources.json", "v034/**/*.patch"],
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
     },
     python_requires=">=3.10",

@@ -83,3 +83,8 @@ if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKE
 import vllm_ascend.patch.worker.patch_v2_static_kernel  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa
+
+# Validate the early binding before using the shared scheduler/worker contracts.
+from vllm_ascend.patch.sawtooth.patch_sawtooth import verify_loaded as _verify_sawtooth
+
+_verify_sawtooth()

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run portable tests against the prepared runtime in a fresh process."""
+"""Run portable tests against unmodified vLLM and the Ascend import adapter in a fresh process."""
 
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 SUITE = [
-    "test_build.py",
+    "test_runtime_patch.py",
     "distributed/test_pp_config.py",
     "distributed/test_sawtooth.py",
     "v1/core/test_sawtooth_phase_cost.py",
@@ -21,14 +21,28 @@ SUITE = [
 
 def main():
     root = Path(__file__).resolve().parents[2]
-    runtime = Path(sys.argv[1]).resolve()
-    if not (runtime / "ascend-sawtooth.json").is_file():
-        raise SystemExit("Expected a prepared private runtime")
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stock", type=Path, help="Repository root of unmodified v0.34.0")
+    parser.add_argument(
+        "--full", action="store_true", help="Include scheduler, KV and RPC suites with vLLM test fixtures"
+    )
+    args = parser.parse_args()
+    stock = args.stock.resolve()
+    if not (stock / "vllm/__init__.py").is_file():
+        raise SystemExit("Expected the root containing the original vllm package")
+    if args.full and not (stock / "tests/v1/core/utils.py").is_file():
+        raise SystemExit("--full needs the upstream tests in the selected vLLM checkout")
     env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join([str(runtime), str(root), *filter(None, [env.get("PYTHONPATH")])])
+    bootstrap = root / "vllm_ascend/patch/sawtooth"
+    env["PYTHONPATH"] = os.pathsep.join([str(bootstrap), str(stock), str(root), *filter(None, [env.get("PYTHONPATH")])])
     env["PYTHONUTF8"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["HF_HUB_OFFLINE"] = "1"
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     tests = root / "tests/sawtooth"
+    selected = [tests] if args.full else [tests / p for p in SUITE]
     subprocess.run(
         [
             sys.executable,
@@ -41,9 +55,9 @@ def main():
             "-p",
             "no:cacheprovider",
             "--tb=short",
-            *[str(tests / p) for p in SUITE],
+            *[str(p) for p in selected],
         ],
-        cwd=runtime,
+        cwd=root.parent,
         env=env,
         check=True,
     )

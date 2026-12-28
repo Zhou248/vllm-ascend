@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the generated integration and extracted policy bodies to the A5 1214 baseline."""
+"""Compare the in-memory integration and extracted policy bodies to the A5 1214 baseline."""
 
 import ast
-from pathlib import Path
 import sys
-import json
+from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[2] / "vllm_ascend/sawtooth"
 MOVED = {
@@ -21,8 +20,8 @@ MOVED = {
 }
 
 
-def tree(path):
-    t = path.read_text(encoding="utf-8")
+def tree(path, source=None):
+    t = source if source is not None else path.read_text(encoding="utf-8")
     for old, new in MOVED.items():
         t = t.replace("vllm." + old.replace("/", "."), "vllm_ascend.sawtooth." + new.replace("/", "."))
     t = t.replace("from .sawtooth import", "from vllm_ascend.sawtooth.model import")
@@ -124,19 +123,23 @@ def rpc(before, after):
     check("RPC", [n for n in bodies(before) if getattr(n, "name", None) != "FutureWrapper"], bodies(after))
 
 
-def verify(ref, runtime):
-    manifest = json.loads((runtime / "ascend-sawtooth.json").read_text(encoding="utf-8"))
+def verify(ref, stock):
+    sys.path.insert(0, str(BASE.parent / "patch/sawtooth"))
+    from patch_sawtooth import AdapterFinder
+
+    finder = AdapterFinder(stock / "vllm")
     for old, new in MOVED.items():
         check(old, bodies(tree(ref / f"vllm/{old}.py")), bodies(tree(BASE / f"{new}.py")))
-    for rel in manifest["adapters"]:
-        a, b = tree(ref / rel), tree(runtime / rel)
+    for name, (path, source) in finder.modules.items():
+        rel = name.replace(".", "/") + ".py"
+        a, b = tree(ref / rel), tree(path, source)
         if rel.endswith("sched/scheduler.py"):
             scheduler(a, b)
         elif rel.endswith("executor/multiproc_executor.py"):
             rpc(a, b)
         else:
             check(rel, a.body, b.body)
-    print(f"Matched {len(MOVED)} migrated module bodies and {len(manifest['adapters'])} integration modules")
+    print(f"Matched {len(MOVED)} migrated module bodies and {len(finder.modules)} integration modules")
 
 
 if __name__ == "__main__":

@@ -1217,12 +1217,13 @@ def test_round_slots_default_off_and_flag_is_strict_boolean():
 def test_round_slot_completion_is_progress_without_engine_core_idle_backoff():
     """Run the actual Core hook without importing its device dependencies."""
     import ast
-    from pathlib import Path
+    from vllm_ascend.patch.sawtooth.patch_sawtooth import installed
 
-    import vllm as vllm_package
-
-    source = Path(next(iter(vllm_package.__path__))) / "v1/engine/core.py"
-    tree = ast.parse(source.read_text(encoding="utf-8"))
+    finder = installed()
+    if finder is None:
+        pytest.skip("Requires the opt-in sawtooth import hook")
+    source, text = finder.modules["vllm.v1.engine.core"]
+    tree = ast.parse(text)
     method = next(
         node
         for node in ast.walk(tree)

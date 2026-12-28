@@ -1445,3 +1445,11 @@
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
 #
+
+# ** File: sawtooth/patch_sawtooth.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. v0.34.0 targets listed in sawtooth/v034/sources.json
+#   Why: scheduler and RPC identities must be bound before CLI and spawn imports.
+#   How: opt-in import-time adapters, checked again at platform and worker init.
+#   Related PR: local experimental interleaving, not yet upstream.
+#   Future Plan: remove adapters as upstream exposes admission/round hooks.

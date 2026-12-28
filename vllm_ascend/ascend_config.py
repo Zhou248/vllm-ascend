@@ -2173,16 +2173,11 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     )
 
     if is_sawtooth_enabled(vllm_config):
-        # Fail before model allocation if PYTHONPATH resolved a stock or legacy scheduler.
-        from pathlib import Path
+        from vllm_ascend.patch.sawtooth.patch_sawtooth import installed, verify_loaded
 
-        import vllm
-
-        if not (Path(vllm.__file__).resolve().parents[1] / "ascend-sawtooth.json").is_file():
-            raise RuntimeError(
-                "Sawtooth PP requires the private runtime from tools/sawtooth/prepare.py. "
-                "Put that directory first on PYTHONPATH in the parent and all workers."
-            )
+        if installed() is None:
+            raise RuntimeError("Enable the Ascend sawtooth bootstrap before importing vLLM")
+        verify_loaded()
         get_sawtooth_plan(vllm_config, vllm_config.model_config.get_total_num_hidden_layers())
         validate_sawtooth_capabilities(vllm_config, new_config)
     new_config.rl_config.apply(new_config)

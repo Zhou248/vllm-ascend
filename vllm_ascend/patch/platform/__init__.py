@@ -118,3 +118,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
+
+# Validate the early binding before using the shared scheduler/worker contracts.
+from vllm_ascend.patch.sawtooth.patch_sawtooth import verify_loaded as _verify_sawtooth
+
+_verify_sawtooth()
