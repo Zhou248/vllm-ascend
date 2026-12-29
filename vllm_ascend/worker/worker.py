@@ -903,6 +903,7 @@ class NPUWorker(GPUWorker):
                     f"/tokens_{scheduler_output.total_num_scheduled_tokens}"
                     f"/decode_{int(scheduler_output.sawtooth_has_decode)}"
                     f"/long_{sum(v > 4 for v in scheduler_output.num_scheduled_tokens.values())}"
+                    f"/tier_{scheduler_output.sawtooth_decode_graph_size}"
                     f"/slot_{execution.slot_id}"
                 )
             with annotation:

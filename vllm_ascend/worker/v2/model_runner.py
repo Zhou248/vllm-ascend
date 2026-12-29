@@ -852,6 +852,13 @@ class NPUModelRunner(GPUModelRunner):
     ):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
+        if getattr(scheduler_output, "sawtooth_decode_graph_size", 0) and (
+            getattr(self, "_sawtooth_round", None) is not scheduler_output
+            or is_profile
+            or len(scheduler_output.num_scheduled_tokens) > scheduler_output.sawtooth_decode_graph_size
+            or (self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs)
+        ):
+            raise RuntimeError("Invalid padded decode split graph dispatch")
         if getattr(self, "_sawtooth_round", None) is not None:
             if dummy_run or self.lora_config:
                 raise RuntimeError("Invalid dummy or LoRA request in a virtual pipeline round")
@@ -1106,6 +1113,10 @@ class NPUModelRunner(GPUModelRunner):
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+        if getattr(scheduler_output, "sawtooth_decode_graph_size", 0) and (
+            uniform_token_count != 1 or batch_state is None or batch_state.has_prefill
+        ):
+            raise RuntimeError("Invalid padded decode split graph dispatch")
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 

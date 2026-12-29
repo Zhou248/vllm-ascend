@@ -66,8 +66,13 @@ class SawtoothAclGraphManager(ModelAclGraphManager):
         self.is_last_pp_rank = stage.is_last
         self.pool = scope.graph_pool
 
-    def dispatch(self, *args, **kwargs):
-        desc = super().dispatch(*args, **kwargs)
+    split_graph_size = 0
+
+    def dispatch(self, num_reqs, num_tokens, *args, **kwargs):
+        size = self.split_graph_size
+        desc = super().dispatch(size or num_reqs, size or num_tokens, *args, **kwargs)
+        if size and (desc.cg_mode != CUDAGraphMode.FULL or desc.num_tokens != size or desc.num_reqs != size):
+            raise RuntimeError("Padded decode split requires its exact captured graph")
         if get_graph_params_scope() is self.graph_scope:
             # Dispatch happens inside runtime.activate before metadata builds.
             # Keep that exact descriptor through preparation and PW execution.

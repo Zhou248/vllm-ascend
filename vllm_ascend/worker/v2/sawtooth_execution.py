@@ -151,6 +151,11 @@ def execute_round(runner, output, intermediate):
         states.num_computed_tokens.gpu.index_copy_(0, rows, positions)
     runner.pp_handler.batch_id = execution.batch_id
     with runtime.activate(execution.round_id):
+        split = getattr(output, "sawtooth_decode_graph_size", 0)
+        if split:
+            if not hasattr(runner.cudagraph_manager, "split_graph_size"):
+                raise RuntimeError("Padded decode split requires a stage graph manager")
+            runner.cudagraph_manager.split_graph_size = split
         carry = _StageCarry(runner.pp_handler)
         runner.pp_handler = carry
         runner._sawtooth_round = output
@@ -158,6 +163,8 @@ def execute_round(runner, output, intermediate):
         try:
             result = runner.execute_model(output, intermediate)
         finally:
+            if split:
+                runner.cudagraph_manager.split_graph_size = 0
             runner.pp_handler = carry.handler
             runner._sawtooth_round = None
             runner._sawtooth_active = False

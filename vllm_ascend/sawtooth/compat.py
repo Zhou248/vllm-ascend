@@ -13,10 +13,10 @@ import vllm
 
 # Source guard for the matching Layered PP interfaces.
 _EXPECTED = {
-    "v1/layered_pp/scheduling.py": "a3aab94633878f1c8934efba0f3fd31769ca11da2881cbe7fb2121a31a52eaad",
-    "v1/layered_pp/engine.py": "2a257714973b97729239cca452011286d4758a558b77a5c369164212f7ca2036",
+    "v1/layered_pp/scheduling.py": "177bd4f35701499c317d581dcdabb2d6c12cc035dd31f207835ed05b89f85312",
+    "v1/layered_pp/engine.py": "a667455edff7fb8dc9510e2dda6a3ce9172c30890698f6c69f69ff78afda5b6d",
     "v1/layered_pp/protocol.py": "13fe74f6e4e8555ed606875149ca90378041557a91ebaeb570738e68c82bca43",
-    "v1/layered_pp/config.py": "0aee5efe9e1bbf9915b026bc8d27282bfd243ce6f91680bb6069d026856b66d6",
+    "v1/layered_pp/config.py": "c8c3609105bce6ee104d0cde35f1abc8b622be5eca22eb8a01c4620551525b53",
     "platforms/interface.py": "a5a26e28171cbe3d6375da929c8abdd9aeb584e610ebab3435fb8c7c2151ef70",
     "config/vllm.py": "b1baa218733153aff8d30dec75cd09101238773e2eed90dd85f234f082e9b66a",
     "distributed/device_communicators/shm_broadcast.py": (
