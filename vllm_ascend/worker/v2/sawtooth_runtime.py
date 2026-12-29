@@ -72,6 +72,13 @@ class SawtoothRunnerRuntime:
             raise ValueError("Sawtooth stage runtime does not yet support microbatch graph execution")
         self._init_stages(runner)
         parallel = runner.vllm_config.parallel_config
+        reuse = (
+            (self.plan.config.enable_sas_metadata_reuse or self.plan.config.enable_decode_sas_metadata_reuse)
+            and parallel.pipeline_parallel_size == 2
+            and parallel.prefill_context_parallel_size in (4, 8)
+            and parallel.tensor_parallel_size == 1
+        )
+        self.sas_metadata_caches = {} if reuse else None
         self._max_full_descs_to_capture = None
         self._capture_mem_samples = None
         profile_runtime = getattr(runner, "sawtooth_profile_runtime", None)

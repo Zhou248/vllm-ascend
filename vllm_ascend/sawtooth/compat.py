@@ -13,10 +13,10 @@ import vllm
 
 # Source guard for the matching Layered PP interfaces.
 _EXPECTED = {
-    "v1/layered_pp/scheduling.py": "e134bf70374bed99f362180807b318db84efffd427cb6525d9bfe807dd755737",
-    "v1/layered_pp/engine.py": "4530c681c52724700aac4b9ed86d96fabd5e5e11c3d3b3c431e979780054391c",
+    "v1/layered_pp/scheduling.py": "30d13592defabee99f1586b0126d6305a0dad458d6506dcf72de2c718ab45633",
+    "v1/layered_pp/engine.py": "a3f4de29650b61cf1f4175c9179e9046315101a53dd2c15bb2e5a9bad958e553",
     "v1/layered_pp/protocol.py": "13fe74f6e4e8555ed606875149ca90378041557a91ebaeb570738e68c82bca43",
-    "v1/layered_pp/config.py": "6590205055633d37aa8236a804b911b8effe563d6e45969b936e1906b83bb89d",
+    "v1/layered_pp/config.py": "a87cfa1224a97aa4be937b95eebc59543174d042fffb2f375840859fb986e7c9",
     "platforms/interface.py": "a5a26e28171cbe3d6375da929c8abdd9aeb584e610ebab3435fb8c7c2151ef70",
     "config/vllm.py": "b1baa218733153aff8d30dec75cd09101238773e2eed90dd85f234f082e9b66a",
     "distributed/device_communicators/shm_broadcast.py": (
@@ -29,7 +29,7 @@ _EXPECTED = {
     "v1/core/kv_cache_utils.py": "3a34d79b0690f7186ff2227249dd0f536e4372be081cb9dacd5ba9bd050b5ca0",
     "v1/core/sched/async_scheduler.py": "6f20da13862bb0ddb071ad8e661c9d63cc88ced2434ea0cdbdd4a9f224d05b25",
     "v1/core/sched/output.py": "be33c93e10b0774f8f30e893cee897f590beae6e959e62f76ff93f904b05e1ff",
-    "v1/core/sched/scheduler.py": "6205fdce1e027d8cb6c20e85dcfc7a0638bfa1bce05862a0964fae6607894d9d",
+    "v1/core/sched/scheduler.py": "e570b83ff3ced0d59c31da6a1ba217f798e841ad05402e08e919d52742d3d124",
     "v1/engine/core.py": "0ac25b6a61191d95be39e09ea2152e15c6af80bd786d217a2248c9bd5ed70e00",
     "v1/engine/input_processor.py": "85a470fa449fe68e5a3b1b4ce9a8837171f3120e24e6da279c0a90a550316ecf",
     "v1/executor/multiproc_executor.py": "714e4b797d1899f55b090f367dbb1543917fea04810562c9f89ce03cb8a6b0a7",

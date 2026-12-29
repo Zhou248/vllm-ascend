@@ -282,6 +282,7 @@ def build_attn_metadata(
     slot_mapping_rows: tuple[torch.Tensor, ...] | None = None,
     common_metadata_callback=None,
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
+    sawtooth_sas_cache: Any | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     # Keep cache-group indices aligned with block_tables and slot_mappings.
@@ -491,6 +492,7 @@ def build_attn_metadata(
                 attn_metadata_extra_kwargs.update(
                     num_actual_reqs=num_actual_reqs,
                     common_ratio_to_sas_metadata=common_ratio_to_sas_metadata,
+                    sawtooth_sas_cache=sawtooth_sas_cache,
                     # FULL graphs replay the padded batch; DSA PCP restore
                     # indices must span the padded extent. Mirror the V4.1
                     # branch so the flag also reaches builders during capture.
@@ -513,6 +515,7 @@ def build_attn_metadata(
                     if pcp_context is None and not for_cudagraph_capture
                     else None,
                     packed_slot_groups=packed_slot_groups,
+                    sawtooth_sas_cache=sawtooth_sas_cache,
                     v41_prefill_override=v41_prefill_override,
                     v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode

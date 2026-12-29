@@ -32,6 +32,7 @@ from vllm_ascend.attention.context_parallel.dsa_cp import (
 from vllm_ascend.attention.dsa_v1 import (
     QLI_METADATA_BUFFER_SIZE,
     SAS_METADATA_BUFFER_SIZE,
+    AscendDSAAttentionMetadataBuilder,
     AscendDSABackend,
     AscendDSAImpl,
     AscendDSALayerMetadata,
@@ -291,13 +292,14 @@ def _make_builder(
     compressor_ratio: int = 4,
     num_speculative_tokens: int | None = None,
     *,
+    builder_cls=AscendDSAMetadataBuilder,
     vllm_config: SimpleNamespace | None = None,
 ) -> AscendDSAMetadataBuilder:
     if vllm_config is None:
         vllm_config = _make_vllm_config(num_speculative_tokens)
     properties = SimpleNamespace(cube_core_num=48, vector_core_num=96)
     with patch.object(torch.npu, "get_device_properties", return_value=properties):
-        builder = AscendDSAMetadataBuilder(
+        builder = builder_cls(
             kv_cache_spec=_make_kv_cache_spec(compressor_ratio),
             layer_names=["model.layers.0.self_attn.attn"],
             vllm_config=vllm_config,
@@ -918,6 +920,7 @@ def test_build_reuses_batched_slot_values_in_persistent_buffer():
             [4 * builder.storage_block_size + 7, -1, 8 * builder.storage_block_size], dtype=torch.int32
         ),
         seq_lens=lengths,
+        seq_lens_cpu=lengths,
         block_table_tensor=torch.tensor([[4, 8]], dtype=torch.int32),
         query_start_loc=torch.tensor([0, count], dtype=torch.int32),
         query_start_loc_cpu=torch.tensor([0, count], dtype=torch.int32),
@@ -3307,3 +3310,90 @@ def test_adaptive_query_bound_reaches_metadata(adaptive, prefill_tokens, expecte
         )
     assert builder._build_sas_metadata.call_args.kwargs["max_seqlen_q"] == expected
     assert builder._build_qli_metadata.call_args.kwargs["max_seqlen_q"] == expected
+
+
+@pytest.mark.parametrize("builder_cls", [AscendDSAMetadataBuilder, AscendDSAAttentionMetadataBuilder])
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "query",
+        "seq",
+        "window",
+        "topk",
+        "dynamic_q",
+        "dynamic_offsets",
+        "new_batch",
+        "order",
+        "step",
+        "ratio",
+        "no_scope",
+        "dspark",
+        "dynamic_cmp",
+        "dynamic_limit",
+        "replay",
+    ],
+)
+def test_sawtooth_sas_reuses_only_equivalent_plans(builder_cls, decode, changed):
+    from vllm_ascend.worker.v2.sawtooth_metadata import SawtoothSASCache
+
+    shared = SawtoothSASCache(enable_decode=decode)
+    first, later = (_make_builder(4, builder_cls=builder_cls) for _ in range(2))
+    calls = []
+
+    def metadata_op(**kwargs):
+        calls.append(kwargs)
+        return torch.full((first.sas_metadata_buffer_size,), len(calls), dtype=torch.int32)
+
+    plan = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=metadata_op, get_dsa_sparse_attn_metadata_kwargs={})
+
+    def build(builder, change=None):
+        q = (1 if decode else 8) + (change == "query")
+        seq = 128 + (change == "seq")
+        req = _make_req_metadata()
+        req.query_start_loc = torch.tensor([0, q], dtype=torch.int32)
+        req.seq_lens = torch.tensor([seq], dtype=torch.int32)
+        req.ori_win_left = 63 if change == "window" else 127
+        req.ori_win_right = 0
+        empty = torch.empty(0, dtype=torch.int32)
+        offsets = empty if decode else req.query_start_loc
+        req.cu_cmp_seqlen_list = empty if decode else None
+        if change == "dynamic_offsets":
+            offsets = torch.tensor([0, seq], dtype=torch.int32)
+        if change == "dynamic_cmp":
+            req.cu_cmp_seqlen_list = req.query_start_loc
+        if change == "dspark":
+            req.dspark_swa_indices = torch.ones(1)
+        if change == "dynamic_q":
+            builder.seqused_q = torch.tensor([q], dtype=torch.int32)
+        if change == "topk":
+            builder.model_config.hf_config.index_topk += 1
+        if change == "ratio":
+            builder.compressor_ratio = 128
+        cache = SawtoothSASCache(enable_decode=decode) if change == "new_batch" else shared
+        if change == "replay":
+            cache = shared.compact_view(("ced-tail", 128))
+        signature = ("b" if change == "order" else "a", 128 + (change == "step"), (0, q), (seq,))
+        local = {} if change == "no_scope" else {"sawtooth_sas_scope": (cache, signature)}
+        return builder._build_sas_metadata(
+            metadata_cache=local,
+            req=req,
+            max_seqlen_q=torch.tensor(q) if change == "dynamic_limit" else q,
+            max_seqlen_kv=seq,
+            cu_seqlens_ori_kv=offsets,
+        )
+
+    with (
+        patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan", return_value=plan),
+        patch("vllm_ascend.attention.dsa_v1.get_tensor_model_parallel_world_size", return_value=1),
+    ):
+        a, b = build(first), build(later)
+        assert a.data_ptr() != b.data_ptr()
+        assert torch.equal(a, b) and len(calls) == 1
+        result = build(later, changed)
+        assert result[0].item() == 2
+        assert a[0].item() == 1
+        if changed in ("dynamic_q", "dynamic_offsets", "dynamic_cmp", "dynamic_limit", "no_scope", "dspark"):
+            assert build(later, changed)[0].item() == 3
+        if changed not in ("ratio", "window", "dspark"):
+            assert result.data_ptr() == b.data_ptr()

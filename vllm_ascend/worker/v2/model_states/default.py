@@ -740,6 +740,16 @@ class AscendModelState(DefaultModelState):
             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)
         self._decoder_replay_common_metadata = {}
         xlite_cfg: XliteGraphConfig | None = getattr(get_ascend_config(), "xlite_graph_config", None)
+        sas_cache = getattr(self, "sawtooth_sas_cache", None)
+        if sas_cache is not None:
+            sas_cache = sas_cache.for_input(
+                input_batch,
+                full_graph=cudagraph_mode == CUDAGraphMode.FULL,
+                global_batch=pcp_context.global_batch if pcp_context is not None else None,
+                for_capture=for_capture,
+                device_metadata=self.device_metadata is not None,
+                speculative=self.vllm_config.speculative_config is not None,
+            )
         slot_mapping_rows = (
             self._get_slot_mapping_rows(slot_mappings)
             if cudagraph_mode == CUDAGraphMode.FULL
@@ -749,6 +759,7 @@ class AscendModelState(DefaultModelState):
             else None
         )
         self.attn_metadata = build_metadata(
+            sawtooth_sas_cache=sas_cache,
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_actual_reqs=num_actual_reqs,

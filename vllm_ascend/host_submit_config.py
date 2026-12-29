@@ -18,6 +18,7 @@ class HostSubmitConfig:
     batch_seq_lens: StrictBool = False
     direct_shared_add: StrictBool = False
     batch_positions: StrictBool = False
+    sas_stream_fastpath: StrictBool = False
     packed_inputs: StrictBool = False
     fused_input_prepare: StrictBool = False
     fused_draft_prepare: StrictBool = False

@@ -271,6 +271,7 @@ def test_executable_runtime_reuses_profile_state_and_buffer_addresses(monkeypatc
     plan = SimpleNamespace(
         plan_id="plan",
         local_stages=lambda _: [stage],
+        config=SimpleNamespace(enable_sas_metadata_reuse=True, enable_decode_sas_metadata_reuse=True),
     )
     model = object()
     state = SimpleNamespace()
@@ -320,6 +321,7 @@ def test_executable_runtime_reuses_profile_state_and_buffer_addresses(monkeypatc
     built_pcp = BoundPCP()
     monkeypatch.setattr(pcp_module, "maybe_build_pcp_manager", lambda *a, **kw: built_pcp)
     runtime = sawtooth_runtime.SawtoothRunnerRuntime(runner, CUDAGraphMode.FULL, 1)
+    assert runtime.sas_metadata_caches == {}
     resource = runtime.stages[0]
     assert resource.model_state is state
     assert resource.input_buffers is profile.input_buffers

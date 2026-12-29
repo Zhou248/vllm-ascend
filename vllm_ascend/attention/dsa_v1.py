@@ -3,6 +3,7 @@
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias
 
 import torch
@@ -1046,6 +1047,31 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             )
             self.seq_lens = self.common_ratio_to_sas_metadata["seq_lens"]
 
+        shared_sas = kwargs.get("sawtooth_sas_cache", self.common_ratio_to_sas_metadata.get("sawtooth_sas_cache"))
+        decode_signature = getattr(shared_sas, "decode_signature", None)
+        reuse_decode = decode_signature is not None and self.num_prefills == 0 and self.speculative_config is None
+        self.common_ratio_to_sas_metadata["sawtooth_sas_decode"] = reuse_decode
+        if (
+            shared_sas is not None
+            and not self._device_metadata_enabled
+            and num_reqs > 0
+            and (reuse_decode or (shared_sas.enable_prefill and not full_graph_mode and self.num_decodes == 0))
+            and (seq_lens_cpu := common_attn_metadata.seq_lens_cpu) is not None
+            and seq_lens_cpu.device.type == "cpu"
+            and len(seq_lens_cpu) >= num_reqs
+            and len(common_attn_metadata.query_start_loc_cpu) >= num_reqs + 1
+        ):
+            # CPU lengths are already computed by input preparation. Their values,
+            # not mutable tensor addresses, identify global versus PCP-local work.
+            signature = (
+                tuple(common_attn_metadata.query_start_loc_cpu[: num_reqs + 1].tolist()),
+                tuple(seq_lens_cpu[:num_reqs].tolist()),
+            )
+            if reuse_decode:
+                signature = ("decode", decode_signature, signature)
+            self.common_ratio_to_sas_metadata["sawtooth_sas_scope"] = (shared_sas, signature)
+        else:
+            self.common_ratio_to_sas_metadata.pop("sawtooth_sas_scope", None)
         self.block_table = common_attn_metadata.block_table_tensor[:num_reqs]
         request_builder = (
             type(self).build_req_metadata
@@ -1122,6 +1148,10 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             if dspark_swa:
                 query_lens = query_start_loc[1:] - query_start_loc[:-1]
                 sas_seq_lens = torch.minimum(seq_lens, query_lens + self.model_config.hf_config.sliding_window)
+            scope = metadata_cache.get("sawtooth_sas_scope")
+            if scope is not None and not dspark_swa:
+                shared, signature = scope
+                metadata_op = partial(shared.run_sas, signature, key, metadata_op)
             sas_metadata = metadata_op(
                 **metadata_kwargs,
                 num_heads_q=n_local_heads,
@@ -1406,6 +1436,15 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             cos, sin = get_cos_and_sin_dsa(
                 positions.long(),
                 use_cache=can_use_rope_cache and self.num_prefills == 0 and not is_dspark,
+                use_fused_gather=(
+                    HAS_TRITON
+                    and full_graph_mode
+                    and cache.get("sawtooth_sas_decode", False)
+                    and get_ascend_config().ascend_host_submit.fused_rope_gather
+                    and self.num_prefills == 0
+                    and self.speculative_config is None
+                    and not self._device_metadata_enabled
+                ),
             )
             if (
                 is_dspark

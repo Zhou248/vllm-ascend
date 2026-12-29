@@ -9,6 +9,8 @@ from vllm.v1.executor import multiproc_executor as mp
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
 from vllm.v1.layered_pp.config import SawtoothConfig, is_sawtooth_enabled
 from vllm.v1.layered_pp.rpc import validate_rpc_result
+from vllm.v1.layered_pp.trace import TracedOutput, command_context, get_sawtooth_trace
+from vllm.v1.outputs import AsyncModelRunnerOutput
 
 _rpc = MultiprocExecutor.collective_rpc
 
@@ -95,6 +97,8 @@ def collective_rpc(
 
 _worker_init = WorkerProc._init_message_queues
 _handle = WorkerProc.handle_output
+_enqueue = WorkerProc.enqueue_output
+_execute = WorkerProc._execute_worker_rpc
 
 
 def _use_async_output(vllm_config) -> bool:
@@ -116,14 +120,66 @@ def _init_worker(self, input_shm_handle, vllm_config):
         self.async_output_copy_thread.start()
 
 
+@wraps(_execute)
+def _execute_worker_rpc(self, rpc_request):
+    trace = get_sawtooth_trace()
+    call_id, method, args, _, _ = rpc_request
+    if not trace.enabled or method not in ("execute_model", "sample_tokens"):
+        return _execute(self, rpc_request)
+    if method == "execute_model":
+        self._sawtooth_trace_command = command_context(args[0] if args else None)
+    context = dict(getattr(self, "_sawtooth_trace_command", {}), rpc_method=method, rank=self.rank, rpc_id=call_id)
+    self._sawtooth_rpc_context = context
+    try:
+        with trace.optional_span("worker.rpc", context):
+            return _execute(self, rpc_request)
+    finally:
+        self._sawtooth_rpc_context = None
+
+
 @wraps(_handle)
 def handle_output(self, output, call_id=0):
+    context = getattr(self, "_sawtooth_rpc_context", None)
+    if context is not None:
+        context = dict(context, output_id=id(output), output_type=type(output).__name__)
+        output = TracedOutput(output, context)
+        with get_sawtooth_trace().optional_span("worker.handle_output", context):
+            return _dispatch(self, output, call_id)
+    return _dispatch(self, output, call_id)
+
+
+def _dispatch(self, output, call_id):
     if not self.use_async_scheduling and getattr(self, "use_async_output", False):
         self.async_output_queue.put((call_id, output))
     else:
         _handle(self, output, call_id)
 
 
+class _TracedAsync(AsyncModelRunnerOutput):
+    def __init__(self, output, context):
+        self.output, self.context = output, context
+
+    def get_output(self):
+        with get_sawtooth_trace().span("worker.get_output", self.context):
+            return self.output.get_output()
+
+    def get_kv_connector_output(self):
+        return self.output.get_kv_connector_output()
+
+
+@wraps(_enqueue)
+def enqueue_output(self, output, call_id=0):
+    if not isinstance(output, TracedOutput):
+        return _enqueue(self, output, call_id)
+    value, context = output.output, output.context
+    if isinstance(value, AsyncModelRunnerOutput):
+        value = _TracedAsync(value, context)
+    with get_sawtooth_trace().optional_span("worker.response_enqueue", context):
+        return _enqueue(self, value, call_id)
+
+
 MultiprocExecutor.collective_rpc = collective_rpc
 WorkerProc._init_message_queues = _init_worker
+WorkerProc._execute_worker_rpc = _execute_worker_rpc
 WorkerProc.handle_output = handle_output
+WorkerProc.enqueue_output = enqueue_output

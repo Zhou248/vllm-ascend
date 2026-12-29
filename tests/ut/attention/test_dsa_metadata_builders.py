@@ -95,6 +95,7 @@ class TestDSAMetadataBuilders(TestCase):
             query_start_loc_cpu=torch.tensor([0, 2], dtype=torch.int32),
             seq_lens=self.builder.seq_lens,
             _seq_lens_cpu=self.builder.seq_lens,
+            seq_lens_cpu=self.builder.seq_lens,
             block_table_tensor=self.builder.block_table,
             slot_mapping=torch.tensor([12, 13], dtype=torch.int32),
             positions=torch.tensor([4, 5]),
@@ -723,7 +724,7 @@ class TestDSAMetadataBuilders(TestCase):
         self.assertIsNotNone(result.global_dsa_metadata.req_metadata.start_pos)
         self.assertIs(builder.common_ratio_to_sas_metadata, shared)
         self.assertNotIn("req_preamble", shared["pcp_global"])
-        self.assertEqual(shared["pcp_local"], {})
+        self.assertEqual(shared["pcp_local"], {"sawtooth_sas_cache": None})
         for offsets in shared["pcp_local_offsets"]:
             torch.testing.assert_close(offsets, torch.tensor([0, 0], dtype=torch.int32))
 
