@@ -345,6 +345,10 @@ class DecoderReplayState:
 
         # Initialize before early exits: capture and profile may also need warmup.
         if self.slots is None:
+            # Before the sawtooth KV cache is allocated the profile runner
+            # has no attention groups. Initialize from the real builders later.
+            if not inputs.attn_groups and get_mrv2_in_profile_run():
+                return
             self._initialize(inputs)
         if for_capture or mode != CUDAGraphMode.NONE or get_mrv2_in_profile_run():
             return
@@ -760,6 +764,7 @@ class DecoderReplayState:
             ):
                 context = get_forward_context()
                 # The replay tail continues the outer forward's MoE dispatch order.
+                context.all_moe_layers = outer.all_moe_layers
                 context.moe_layer_index = outer.moe_layer_index
                 replay_mask = context.additional_kwargs.get("mc2_mask")
                 if replay_mask is not None:

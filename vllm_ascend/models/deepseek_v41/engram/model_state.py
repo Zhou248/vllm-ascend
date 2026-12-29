@@ -98,10 +98,19 @@ class EngramModelState(AscendModelState):
         self._global_replay_start = CpuGpuBuffer(self.max_num_reqs, dtype=torch.int32, device=device, pin_memory=False)
         self._replay_groups: tuple[int, torch.Tensor] | None = None
         layers = getattr(model, "decoder_replay_layers", None)
+        stage = getattr(model, "stage", None)
+        if stage is not None:
+            _, layers = model.model.stage_replays.get(stage.group_id, (None, None))
         self.decoder_replay_state = DecoderReplayState(vllm_config, layers, device) if layers is not None else None
         depth = model.token_lookback_depth
         self.lookback_token_ids: torch.Tensor | None = None
         self._cg_mode: CUDAGraphMode | None = None
+        # The stage wrapper delegates lookback depth to its physical-rank
+        # owner. A returning group may own none of that rank's Engram layers.
+        # Keep multi-DP producer/collective participation as configured.
+        if depth and stage is not None and vllm_config.parallel_config.data_parallel_size == 1:
+            if not any(stage.start_layer <= idx < stage.end_layer for idx in model.model.local_engram_layer_ids):
+                depth = 0
         if depth > 0:
             model.register_forward_pre_hook(self._prepare_engram_before_forward, with_kwargs=True)
             # Persistent so a captured graph can read it on replay.

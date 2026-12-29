@@ -3,6 +3,7 @@
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -137,7 +138,9 @@ class AscendDecoderReplayLayers:
             return tuple(outputs)
 
 
-def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> AscendDecoderReplayLayers | None:
+def make_decoder_replay(
+    model: "DeepseekV41Model", config: VllmConfig, *, stage=None
+) -> AscendDecoderReplayLayers | None:
     if not getattr(config.cache_config, "swa_bounded_replay", False):
         return None
     parallel = config.parallel_config
@@ -147,17 +150,19 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
     draft_window = getattr(draft_hf_config, "sliding_window", None)
     draft_layer_types = getattr(draft_hf_config, "layer_types", None) or ()
     cut = max(model.config.kv_source_layer_ids)
-    start = getattr(model, "start_layer", 0)
+    start = getattr(model, "start_layer", 0) if stage is None else stage.start_layer
+    end = model.end_layer if stage is None else stage.end_layer
     # Only the stage owning the last source can run its full-batch KV writer.
     trim_cut_layer = (
-        start <= cut < model.end_layer
+        stage is None
+        and start <= cut < end
         and hasattr(model, "layers")
         and parallel.prefill_context_parallel_size == 1
         and not model.use_sequence_parallel
         and cut not in getattr(model.config, "engram_layer_ids", ())
     )
     replay_start = max(start, cut if trim_cut_layer else cut + 1)
-    if replay_start >= model.end_layer:
+    if replay_start >= end:
         return None
     dcp = parallel.decode_context_parallel_size
     if model.use_sequence_parallel:
@@ -194,49 +199,54 @@ def make_decoder_replay(model: "DeepseekV41Model", config: VllmConfig) -> Ascend
     elif config.lora_config is not None:
         reason = "LoRA token mappings need to follow the replay batch"
     else:
-        model.decoder_replay_start = replay_start
+        if stage is None:
+            model.decoder_replay_start = replay_start
+            run_layers = model._run_replay_layers
+            indices, lengths = model.topk_indices_buffer, model.topk_lengths_buffer
+            candidates, candidate_lengths = model.candidate_indices_buffer, model.candidate_lengths_buffer
+        else:
+            run_layers = partial(model._run_replay_layers, layer_range=range(replay_start, end))
+            shared = model.stage_states[stage.group_id]
+            indices, lengths = shared.topk_indices, shared.topk_lengths
+            candidates, candidate_lengths = shared.candidates, shared.candidate_lengths
         row_buffers = []
         cut_writes_index_outputs = trim_cut_layer and cut in getattr(model.config, "index_source_layer_ids", ())
         cut_writes_candidate_outputs = trim_cut_layer and cut == getattr(
             model.config, "candidate_source_layer_id", None
         )
         if not cut_writes_index_outputs:
-            row_buffers.append(model.topk_indices_buffer)
+            row_buffers.append(indices)
         if not cut_writes_candidate_outputs:
-            row_buffers.extend((model.candidate_indices_buffer, model.candidate_lengths_buffer))
+            row_buffers.extend((candidates, candidate_lengths))
         if not cut_writes_index_outputs:
-            row_buffers.append(model.topk_lengths_buffer)
+            row_buffers.append(lengths)
         write_batch_kv = model.layers[cut].write_kv if trim_cut_layer else None
         first_swa_prefix = model.layers[cut].self_attn.v41_impl.swa_prefix if trim_cut_layer else None
         logger.info_once(
             "Ascend MRV2 decoder bounded replay: layers %d-%d keep each prefill's last %d tokens.",
             replay_start,
-            model.end_layer - 1,
+            end - 1,
             model.config.sliding_window,
         )
         replay = AscendDecoderReplayLayers(
             model.config.sliding_window,
-            model._run_replay_layers,
+            run_layers,
             row_buffers,
             write_batch_kv=write_batch_kv,
             first_swa_prefix=first_swa_prefix,
         )
+        replay.start_layer = replay_start
         replay.sequence_parallel = model.use_sequence_parallel
         ratios = getattr(model.config, "compress_ratios", None)
         if ratios is not None and parallel.prefill_context_parallel_size == 1:
             # The cut layer has its own replay floor. Its original full
             # batch cache writes use the target metadata before compaction.
             first_regular_layer = replay_start + int(first_swa_prefix is not None)
-            replay.smla_plan_ratios = tuple(dict.fromkeys(ratios[first_regular_layer : model.end_layer]))
+            replay.smla_plan_ratios = tuple(dict.fromkeys(ratios[first_regular_layer:end]))
             if first_swa_prefix is not None:
                 replay.first_swa_plan_ratios = (ratios[replay_start],)
         if parallel.pipeline_parallel_size > 1:
-            replay.output_row_buffers = [
-                model.topk_indices_buffer,
-                model.topk_lengths_buffer,
-                model.candidate_indices_buffer,
-                model.candidate_lengths_buffer,
-            ]
+            replay.output_row_buffers = [indices, lengths, candidates, candidate_lengths]
         return replay
     logger.warning_once("Ascend decoder bounded replay is disabled: %s.", reason)
     return None

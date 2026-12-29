@@ -62,3 +62,9 @@ import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dspark  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa
+
+
+from vllm_ascend.sawtooth.compat import supports_layered_pp
+
+if supports_layered_pp():
+    import vllm_ascend.patch.worker.patch_sawtooth_models  # noqa: F401,E402

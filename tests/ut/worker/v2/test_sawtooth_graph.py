@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+from vllm.config.compilation import CUDAGraphMode
+from vllm.sequence import IntermediateTensors
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, ModelCudaGraphManager
+
+from vllm_ascend.compilation import acl_graph
+from vllm_ascend.compilation.acl_graph import GraphParamsScope, get_graph_params_descriptor
+from vllm_ascend.worker.v2 import aclgraph_utils, sawtooth_graph, sawtooth_runtime
+
+
+@pytest.fixture
+def manager(monkeypatch):
+    mgr = object.__new__(sawtooth_graph.SawtoothAclGraphManager)
+    mgr.stage_model = object()
+    mgr.graph_scope = GraphParamsScope(("plan", 2), object())
+    mgr.vllm_config = object()
+    mgr._max_full_descs_to_capture = None
+    monkeypatch.setattr(sawtooth_graph, "set_current_vllm_config", lambda _: nullcontext())
+    return mgr
+
+
+def test_capture_preserves_descriptor_identity_and_fixed_callable(manager, monkeypatch):
+    descs = [BatchExecutionDescriptor(CUDAGraphMode.FULL, 8, n) for n in (4, 8)]
+    original = manager._capture_descs = {CUDAGraphMode.FULL: descs}
+    seen = {}
+
+    def capture(self, model, *args, **kwargs):
+        assert model is manager.stage_model
+        scope, desc = acl_graph.get_graph_params_scope(), get_graph_params_descriptor()
+        assert scope is manager.graph_scope
+        assert self._capture_descs == {CUDAGraphMode.FULL: [desc]}
+        seen[scope.identity, desc] = model
+
+    monkeypatch.setattr(aclgraph_utils.ModelAclGraphManager, "capture", capture)
+    manager.capture(manager.stage_model)
+    assert manager._capture_descs is original
+    assert list(seen) == [(manager.graph_scope.identity, desc) for desc in descs]
+    with pytest.raises(ValueError, match="fixed stage"):
+        manager.capture(object())
+
+
+def test_capture_exception_restores_descriptor_table(manager, monkeypatch):
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 8, 8)
+    original = manager._capture_descs = {CUDAGraphMode.FULL: [desc]}
+    previous = acl_graph.get_graph_params_scope()
+    monkeypatch.setattr(aclgraph_utils.ModelAclGraphManager, "capture", Mock(side_effect=RuntimeError("capture")))
+    with pytest.raises(RuntimeError, match="capture"):
+        manager.capture(manager.stage_model)
+    assert manager._capture_descs is original
+    assert acl_graph.get_graph_params_scope() is previous
+
+
+def test_piecewise_dispatch_replays_captured_entry_without_recapture(manager, monkeypatch):
+    desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 8, None)
+    previous = get_graph_params_descriptor()
+    with manager.activate(desc):
+        captured_key = (manager.graph_scope.identity, get_graph_params_descriptor())
+    context = SimpleNamespace(batch_descriptor="batch8", cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)
+    graph = Mock()
+    result = object()
+    wrapper = object.__new__(acl_graph.ACLGraphWrapper)
+    wrapper.graph_scope = manager.graph_scope
+    wrapper.graph_pool = manager.graph_scope.graph_pool
+    wrapper.runtime_mode = CUDAGraphMode.PIECEWISE
+    wrapper.is_debugging_mode = False
+    wrapper.enable_enpu = False
+    wrapper.use_eagle = False
+    wrapper.concrete_aclgraph_entries = {
+        (*captured_key, context.batch_descriptor): acl_graph.ACLGraphEntry(
+            batch_descriptor=context.batch_descriptor,
+            aclgraph=graph,
+            output=result,
+        )
+    }
+    monkeypatch.setattr(aclgraph_utils.ModelAclGraphManager, "dispatch", lambda *args, **kwargs: desc)
+    monkeypatch.setattr(acl_graph, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(acl_graph, "get_forward_context", lambda: context)
+    monkeypatch.setattr(acl_graph, "_EXTRA_CTX", SimpleNamespace(is_draft_model=False))
+    monkeypatch.setattr(acl_graph, "UpdatableGraph", Mock(side_effect=AssertionError("recapture")))
+    with manager.activate():
+        assert get_graph_params_descriptor() is None
+        assert manager.dispatch(2, 8, None, 0) is desc
+        assert (manager.graph_scope.identity, get_graph_params_descriptor()) == captured_key
+        assert wrapper() is result
+    assert get_graph_params_descriptor() is previous
+    graph.replay.assert_called_once_with()
+    assert len(wrapper.concrete_aclgraph_entries) == 1
+
+
+def test_output_staging_preserves_hidden_and_residual_after_graph_reuse():
+    output = IntermediateTensors({"hidden_states": torch.arange(6).reshape(2, 3), "residual": torch.ones(2, 3)})
+    lease = IntermediateTensors({key: torch.empty_like(value) for key, value in output.tensors.items()})
+    sawtooth_graph.stage_output_to_lease(output, lease)
+    output["hidden_states"].zero_()
+    output["residual"].zero_()
+    assert torch.equal(lease["hidden_states"], torch.arange(6).reshape(2, 3))
+    assert torch.equal(lease["residual"], torch.ones(2, 3))
+    with pytest.raises(ValueError, match="alias"):
+        sawtooth_graph.stage_output_to_lease(lease, lease)
+    with pytest.raises(ValueError, match="schema"):
+        sawtooth_graph.stage_output_to_lease(output, IntermediateTensors({"hidden_states": torch.empty(2, 3)}))
+
+
+def test_updatable_graph_resolves_only_this_graph_before_replay(monkeypatch):
+    calls = []
+    metadata = {"model.layers.16.attn": object()}
+    desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=8, num_reqs=8)
+
+    class Graph:
+        tasks = ["tasks16"]
+
+        def resolve_tasks(self, source):
+            assert source is metadata
+            calls.append("resolve_group_tasks")
+            return "tasks16"
+
+        def update(self, stream, tasks):
+            assert tasks == "tasks16"
+            calls.append("update_group_tasks")
+
+    manager = object.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager.graph_scope = GraphParamsScope(("plan", 2), object())
+    manager.graphs = {desc: Graph()}
+    manager.model_runner = SimpleNamespace(model_state=SimpleNamespace(attn_metadata=metadata))
+    manager.recovery_replayed_graphs = set()
+    manager.update_stream = SimpleNamespace(wait_stream=lambda _: calls.append("wait_previous_compute"))
+    monkeypatch.setattr(aclgraph_utils, "UpdatableGraph", Graph)
+    monkeypatch.setattr(aclgraph_utils, "ContextSource", lambda value: value)
+    monkeypatch.setattr(aclgraph_utils.torch.npu, "current_stream", lambda: object())
+    monkeypatch.setattr(ModelCudaGraphManager, "run_fullgraph", lambda *args: calls.append("replay"))
+    # The update stream must wait before replay, never for that replay's own events.
+    previous = get_graph_params_descriptor()
+    manager.run_fullgraph(desc)
+    assert get_graph_params_descriptor() is previous
+    assert manager.recovery_replayed_graphs == {desc}
+    assert calls == ["resolve_group_tasks", "wait_previous_compute", "replay", "update_group_tasks"]
+
+
+def test_stage_attention_builders_are_new_and_preserve_kv_group_ids(monkeypatch):
+    class Group:
+        def __init__(self, backend, names, spec, group_id):
+            self.layer_names = names
+            self.kv_cache_group_id = group_id
+            self.builder = None
+
+        def create_metadata_builders(self, *args, **kwargs):
+            self.builder = object()
+
+    original = SimpleNamespace(
+        backend=object(),
+        layer_names=[
+            "model.layers.0.self_attn",
+            "model.layers.16.self_attn",
+            "model.layers.40.attn",
+            "mtp.1.self_attn.swa_cache",
+        ],
+        kv_cache_spec=object(),
+        kv_cache_group_id=1,
+    )
+    runner = SimpleNamespace(vllm_config=None, device=None, attn_groups=[[], [original]], kernel_block_sizes=[64, 128])
+    monkeypatch.setattr(sawtooth_graph, "AttentionGroup", Group)
+    monkeypatch.setattr(sawtooth_graph, "set_current_vllm_config", lambda _: nullcontext())
+    # Draft names lack a target layer index and must be excluded before parsing.
+    runner.speculator = SimpleNamespace(draft_attn_layer_names={"mtp.1.self_attn.swa_cache"})
+    last = sawtooth_graph.make_stage_attention_groups(runner, SimpleNamespace(start_layer=32, end_layer=43))
+    assert last[1][0].layer_names == ["model.layers.40.attn"]
+    first = sawtooth_graph.make_stage_attention_groups(runner, SimpleNamespace(start_layer=0, end_layer=8))
+    second = sawtooth_graph.make_stage_attention_groups(runner, SimpleNamespace(start_layer=16, end_layer=24))
+    assert first[0] == second[0] == []
+    assert first[1][0].layer_names == ["model.layers.0.self_attn"]
+    assert second[1][0].layer_names == ["model.layers.16.self_attn"]
+    assert first[1][0].kv_cache_group_id == second[1][0].kv_cache_group_id == 1
+    assert first[1][0].builder is not second[1][0].builder
+
+
+@pytest.mark.parametrize("pcp", [None, object()])
+def test_stage_runtime_restores_runner_after_exception_and_rejects_nested_scope(pcp):
+    runtime = object.__new__(sawtooth_runtime.SawtoothRunnerRuntime)
+    runner = SimpleNamespace(
+        model=object(), input_buffers=object(), kv_cache_config=object(), req_states=SimpleNamespace(req_id_to_index={})
+    )
+    previous = vars(runner).copy()
+    stage = SimpleNamespace(is_first=False, is_last=False)
+    state = SimpleNamespace()
+    manager = SimpleNamespace(activate=lambda: nullcontext())
+    resource = sawtooth_runtime.SawtoothStageResources(
+        stage,
+        object(),
+        SimpleNamespace(model_state=state, attn_groups=[], pcp_manager=pcp),
+        object(),
+        object(),
+        manager,
+    )
+    runtime.__dict__.update(
+        runner=runner,
+        base_model_state=SimpleNamespace(),
+        stages={1: resource},
+        _active_round=None,
+    )
+    with pytest.raises(RuntimeError, match="model failure"), runtime.activate(1) as active:
+        assert active is resource
+        assert runner.model_state is state
+        assert runner.pcp_manager is pcp
+        assert runner.cudagraph_manager is manager
+        assert runner.is_first_pp_rank is False
+        with pytest.raises(RuntimeError, match="cannot be nested"), runtime.activate(1):
+            pass
+        raise RuntimeError("model failure")
+    assert vars(runner) == previous
+    assert runtime._active_round is None
+
+
+def test_runtime_late_metadata_binding_allocates_independent_executors():
+    class Metadata:
+        pass
+
+    runtime = object.__new__(sawtooth_runtime.SawtoothRunnerRuntime)
+    states = [SimpleNamespace(), SimpleNamespace()]
+    base = SimpleNamespace(device_metadata=None, kvpp_runtime=object())
+    runtime.__dict__.update(
+        runner=SimpleNamespace(kv_cache_config=object(), req_states=SimpleNamespace(req_id_to_index={})),
+        base_model_state=base,
+        stages={index: SimpleNamespace(model_state=state) for index, state in enumerate(states)},
+    )
+    runtime.refresh_shared_state()
+    base.device_metadata = Metadata()
+    runtime.refresh_shared_state()
+    assert states[0].device_metadata is not states[1].device_metadata
+    assert states[0].device_metadata is not base.device_metadata
+    assert states[0].kvpp_runtime is states[1].kvpp_runtime is base.kvpp_runtime
+    first_executor = states[0].device_metadata
+    runtime.refresh_shared_state()
+    assert states[0].device_metadata is first_executor
+
+
+def test_profile_scope_needs_no_kv_metadata_and_preserves_dummy_query_flags():
+    runtime = object.__new__(sawtooth_runtime.SawtoothProfileRuntime)
+    runner = SimpleNamespace(input_buffers=SimpleNamespace(dummy_num_tokens=3, profile_cpp=True))
+    previous = vars(runner).copy()
+    inputs = SimpleNamespace(dummy_num_tokens=None, profile_cpp=False)
+    resource = sawtooth_runtime.SawtoothStageResources(
+        SimpleNamespace(is_first=False, is_last=True),
+        object(),
+        SimpleNamespace(model_state=SimpleNamespace(), attn_groups=[]),
+        inputs,
+        object(),
+        None,
+    )
+    runtime.__dict__.update(runner=runner, base_model_state=SimpleNamespace(), stages={1: resource}, _active_round=None)
+    with runtime.activate(1):
+        assert runner.cudagraph_manager is None
+        assert runner.attn_groups == []
+        assert runner.input_buffers.dummy_num_tokens == 3
+        assert runner.input_buffers.profile_cpp is True
+    assert vars(runner) == previous
+    assert inputs.dummy_num_tokens is None
+    assert inputs.profile_cpp is False
+
+
+def test_executable_runtime_reuses_profile_state_and_buffer_addresses(monkeypatch):
+    stage = SimpleNamespace(group_id=2, round_id=0, is_first=False, is_last=False)
+    plan = SimpleNamespace(
+        plan_id="plan",
+        local_stages=lambda _: [stage],
+    )
+    model = object()
+    state = SimpleNamespace()
+    profile = sawtooth_runtime.SawtoothStageResources(
+        stage,
+        model,
+        SimpleNamespace(model_state=state),
+        object(),
+        object(),
+        None,
+    )
+    original = SimpleNamespace(sawtooth_plan=plan, get_sawtooth_stage=lambda _: model)
+    runner = SimpleNamespace(
+        ubatch_runner=None,
+        model=original,
+        model_state=SimpleNamespace(),
+        sawtooth_profile_runtime=SimpleNamespace(plan=plan, stages={0: profile}),
+        jit_warmup_registry=SimpleNamespace(activate=lambda: nullcontext()),
+        vllm_config=SimpleNamespace(),
+        device="cpu",
+        kv_cache_config=object(),
+        req_states=SimpleNamespace(req_id_to_index={}),
+    )
+    monkeypatch.setattr(sawtooth_runtime, "get_pp_group", lambda: SimpleNamespace(rank_in_group=0))
+    monkeypatch.setattr(
+        sawtooth_runtime,
+        "make_stage_runner_view",
+        lambda *args, model_state: SimpleNamespace(model_state=model_state, attn_groups=[]),
+    )
+    monkeypatch.setattr(sawtooth_runtime, "SawtoothAclGraphManager", lambda *args, **kwargs: object())
+    monkeypatch.setattr(sawtooth_runtime, "AscendInputBuffers", Mock(side_effect=AssertionError("reallocation")))
+    runtime = sawtooth_runtime.SawtoothRunnerRuntime(runner, CUDAGraphMode.FULL, 1)
+    resource = runtime.stages[0]
+    assert resource.model_state is state
+    assert resource.input_buffers is profile.input_buffers
+    assert resource.intermediate_tensors is profile.intermediate_tensors
+
+
+def test_stage_capture_uses_replay_input_buffers():
+    runtime = object.__new__(sawtooth_runtime.SawtoothRunnerRuntime)
+    global_inputs = object()
+    capture = Mock()
+    resource = SimpleNamespace(
+        model=object(),
+        model_state=object(),
+        input_buffers=global_inputs,
+        intermediate_tensors=object(),
+        view=SimpleNamespace(attn_groups=[], pcp_manager=None),
+        manager=SimpleNamespace(capture=capture),
+    )
+    runtime.__dict__.update(
+        original_model=object(),
+        stages={0: resource},
+        plan=SimpleNamespace(virtual_size=1, config=SimpleNamespace(enable_dspark_draft_graph=False)),
+        runner=SimpleNamespace(block_tables=object(), kv_cache_config=object()),
+        _max_full_descs_to_capture=None,
+        _capture_mem_samples=None,
+        refresh_shared_state=lambda: None,
+        activate=lambda _: nullcontext(),
+    )
+    runtime.capture(runtime.original_model)
+    assert capture.call_args.args[2] is global_inputs
+    assert capture.call_args.kwargs["pcp_manager"] is resource.view.pcp_manager
+
+
+def test_stage_view_initializes_its_own_v41_builders(monkeypatch):
+    from vllm_ascend.worker.v2 import utils
+
+    original_groups = [[object()]]
+    rebuilt_groups = [[object()]]
+    runner = SimpleNamespace(
+        vllm_config=object(),
+        model_state=SimpleNamespace(),
+        attn_groups=original_groups,
+        update_stream=object(),
+        dp_size=1,
+        speculative_config=None,
+    )
+    prepare = Mock()
+    monkeypatch.setattr(sawtooth_graph, "set_current_vllm_config", lambda _: nullcontext())
+    monkeypatch.setattr(sawtooth_graph, "make_stage_attention_groups", lambda *_: rebuilt_groups)
+    monkeypatch.setattr(utils, "prepare_v41_source_rope", prepare)
+    view = sawtooth_graph.make_stage_runner_view(runner, object(), object(), model_state=SimpleNamespace())
+    prepare.assert_called_once_with(view)
+    assert view.attn_groups is rebuilt_groups
+    assert runner.attn_groups is original_groups

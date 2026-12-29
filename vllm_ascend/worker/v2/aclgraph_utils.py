@@ -41,6 +41,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.compilation.acl_graph import GraphParamsScope, use_graph_params_scope
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -105,6 +106,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: UBatchRunner | None = None,
+        graph_scope: GraphParamsScope | None = None,
     ):
         # vLLM main (#51700) passes the microbatch runner into the graph
         # manager.
@@ -121,6 +123,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
         expert_offload.prepare_graph_capture(self, super().needs_capture)
+        self.graph_scope = graph_scope
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
 
     # TODO(#28523): Revert the metadata wait workaround from #27968 once #28561 lands.
@@ -142,6 +145,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
+        with use_graph_params_scope(self.graph_scope, desc):
+            return self._run_fullgraph_scoped(desc)
+
+    def _run_fullgraph_scoped(self, desc):
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata

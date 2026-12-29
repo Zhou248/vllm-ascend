@@ -127,6 +127,12 @@ class NPUPlatform(Platform):
     ]
 
     @classmethod
+    def supports_layered_pp(cls) -> bool:
+        from vllm_ascend.sawtooth.compat import supports_layered_pp
+
+        return supports_layered_pp()
+
+    @classmethod
     def supports_eplb(cls) -> bool:
         return True
 
@@ -457,7 +463,6 @@ class NPUPlatform(Platform):
     @classmethod
     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
         """Apply Ascend-specific defaults."""
-
         if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
             compilation_config = vllm_config.compilation_config
             custom_ops = compilation_config.custom_ops
@@ -899,7 +904,6 @@ def _install_device_id_narrowing(parser) -> None:
     platform API: no vLLM object is replaced, and the wrapper only affects the
     parser instance handed to the platform.
     """
-
     if getattr(parser, "_ascend_device_id_narrowing_installed", False):
         return
     parser._ascend_device_id_narrowing_installed = True

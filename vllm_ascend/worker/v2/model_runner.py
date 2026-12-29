@@ -121,6 +121,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.sawtooth.compat import is_sawtooth_enabled
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_replicated_indexer,
@@ -404,6 +405,10 @@ class NPUModelRunner(GPUModelRunner):
 
         expert_offload.initialize(self)
 
+        if is_sawtooth_enabled(self.vllm_config):
+            from vllm_ascend.worker.v2.sawtooth_runtime import create_profile_runtime
+
+            self.sawtooth_profile_runtime = create_profile_runtime(self)
         # In cudagraph modes the dumper must be started before graph capture so
         # that aclgraph capture/replay is instrumented (v1 parity: v1 starts
         # the dumper at the end of load_model).
@@ -427,6 +432,14 @@ class NPUModelRunner(GPUModelRunner):
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
+        runtime = getattr(self, "sawtooth_runtime", None)
+        if runtime is not None and not getattr(self, "_sawtooth_active", False):
+            with runtime.activate(runtime.plan.virtual_size - 1):
+                self._sawtooth_active = True
+                try:
+                    return self.sample_tokens(grammar_output)
+                finally:
+                    self._sawtooth_active = False
         if (
             lmhead_tp_enable()
             and self.prompt_logprobs_worker is not None
@@ -839,6 +852,29 @@ class NPUModelRunner(GPUModelRunner):
     ):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
+        if getattr(self, "_sawtooth_round", None) is not None:
+            if dummy_run or self.lora_config:
+                raise RuntimeError("Invalid dummy or LoRA request in a virtual pipeline round")
+            if self.dp_size != 1 or self.dcp_size > 1 or self.ubatch_runner is not None:
+                raise RuntimeError("Virtual pipeline rounds require DP1 without DCP or DBO")
+        if not getattr(self, "_sawtooth_active", False) and is_sawtooth_enabled(self.vllm_config):
+            from vllm_ascend.worker.v2.sawtooth_execution import execute_dummy, execute_empty
+
+            if dummy_run:
+                return execute_dummy(
+                    self,
+                    scheduler_output,
+                    dummy_run=True,
+                    skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+                    is_profile=is_profile,
+                    context_len=context_len,
+                    num_dummy_reqs=num_dummy_reqs,
+                    valid_dummy_state_slots=valid_dummy_state_slots,
+                    randomize_inputs=randomize_inputs,
+                )
+            if scheduler_output.total_num_scheduled_tokens == 0:
+                return execute_empty(self, scheduler_output)
+            raise RuntimeError("Sawtooth model work requires an explicit virtual round")
 
         # Preemption stores must complete before the parent updates states and
         # reuses or zeroes the preempted requests' physical KV cache blocks.
@@ -925,6 +961,11 @@ class NPUModelRunner(GPUModelRunner):
 
         return output
 
+    def execute_sawtooth_round(self, scheduler_output, intermediate_tensors):
+        from vllm_ascend.worker.v2.sawtooth_execution import execute_round
+
+        return execute_round(self, scheduler_output, intermediate_tensors)
+
     def _maybe_send_draft_kv(self, scheduler_output: SchedulerOutput) -> None:
         """Write draft KV on P, then let D pull the exact allocated cache pages."""
         if not getattr(self, "pd_dspark_aux_layer_ids", ()) or not self.is_last_pp_rank:
@@ -1000,6 +1041,15 @@ class NPUModelRunner(GPUModelRunner):
             getattr(self, "_cow_page_views", None),
         ):
             super().update_requests(scheduler_output)
+
+    def _update_request_states(self, scheduler_output: SchedulerOutput) -> None:
+        # A real stage has already consumed its keyed producer and admitted
+        # the logical batch once, before binding virtual-stage resources.
+        admitted = getattr(self, "_sawtooth_round", None)
+        if admitted is None:
+            return super()._update_request_states(scheduler_output)
+        if admitted is not scheduler_output or not getattr(self, "_sawtooth_active", False):
+            raise RuntimeError("Missing active virtual round")
 
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
@@ -1371,6 +1421,8 @@ class NPUModelRunner(GPUModelRunner):
         batch_desc: BatchExecutionDescriptor,
         num_active_loras: int,
     ) -> AscendInputBatch | InputBatch:
+        if getattr(self, "_sawtooth_round", None) is not None and batch_desc.num_ubatches > 1:
+            raise RuntimeError("Unexpected DP microbatch descriptor for a virtual round")
         # vLLM #56456 added num_active_loras to prepare_inputs on main; it
         # only feeds FastPrefillHelper, which this Ascend path does not use.
         if self.input_buffers.use_upstream_inputs:
@@ -1709,10 +1761,22 @@ class NPUModelRunner(GPUModelRunner):
         batch_req_state: BatchReqState,
     ):
         req_ids = batch_req_state.req_ids
+        steps = getattr(scheduler_output, "sawtooth_request_steps", None)
+        if steps is not None:
+            # A virtual round owns immutable positions. A physical-runner D2H
+            # snapshot may belong to another in-flight prompt chunk.
+            if self.ascend_config.ascend_host_submit.batch_seq_lens:
+                from vllm_ascend.worker.v2.sawtooth_prepare import copy_sawtooth_seq_lens
+
+                copy_sawtooth_seq_lens(self.input_buffers.seq_lens_np, req_ids, steps)
+            else:
+                for i, req_id in enumerate(req_ids):
+                    self.input_buffers.seq_lens_cpu[i] = steps[req_id].token_end
+            return
+
         req_id_to_index = self.req_states.req_id_to_index
         # PCP already consumes this NumPy counter, so update it in place.
         num_computed_tokens_cpu = self.req_states.num_computed_tokens_np
-
         # Wait for and consume the snapshot only when its producer runs.
         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
@@ -1882,6 +1946,18 @@ def graph_manager_wrapper(model_runner):
         decode_query_lens: Mapping[int, int] | None = None,
     ):
         assert decode_query_lens is not None
+        if is_sawtooth_enabled(vllm_config):
+            from vllm_ascend.worker.v2.sawtooth_runtime import SawtoothRunnerRuntime
+
+            runtime = SawtoothRunnerRuntime(
+                model_runner,
+                cudagraph_mode,
+                decode_query_lens,
+                lora_capture_cases=lora_capture_cases,
+                varlen_decode=varlen_decode,
+            )
+            model_runner.sawtooth_runtime = runtime
+            return runtime
         return ModelAclGraphManager(
             vllm_config,
             device,

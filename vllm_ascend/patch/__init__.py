@@ -1382,3 +1382,8 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+
+# ** Files: platform/patch_sawtooth*.py and worker/patch_sawtooth_models.py **
+# Targets: KV planning, worker RPC and Qwen layer construction.
+# Virtual stages need aligned KV pools, replies from each physical rank
+# and non-contiguous layer ownership. Scheduling stays in vLLM.
