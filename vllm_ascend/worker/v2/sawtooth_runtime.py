@@ -13,6 +13,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.sawtooth_graph import SawtoothAclGraphManager, make_stage_runner_view
+from vllm_ascend.worker.v2.sawtooth_memory import local_stage_rows, share_decode_pool
 
 
 @dataclass
@@ -118,6 +119,10 @@ class SawtoothRunnerRuntime:
                     getattr(view.model_state, "decoder_replay_state", None) is not None
                     and parallel.data_parallel_size == 1
                 )
+            # Only the allocator pool is shared. Handles, descriptors, graph
+            # outputs and input addresses remain owned by individual stages.
+            if self.stages and share_decode_pool(runner.vllm_config):
+                view.saw_shared_pool = self.stages[0].manager.pool
             manager = SawtoothAclGraphManager(
                 runner.vllm_config,
                 runner.device,
@@ -141,7 +146,7 @@ class SawtoothRunnerRuntime:
         carry = None
         if not model.stage.is_first:
             # Incoming tensors belong to the preceding global group.
-            rows = runner.max_num_tokens
+            rows = local_stage_rows(runner.vllm_config) or runner.max_num_tokens
             carry = model.make_empty_intermediate_tensors(rows, runner.dtype, runner.device)
             if not carry.tensors:
                 raise ValueError(f"Empty incoming carry schema for sawtooth group {model.stage.group_id}")
@@ -263,6 +268,11 @@ class SawtoothRunnerRuntime:
                     pcp_manager=pcp_manager,
                     **capture_options,
                 )
+                replay_state = getattr(resource.model_state, "decoder_replay_state", None)
+                replay = getattr(replay_state, "layers", None)
+                capture_compact = getattr(replay, "capture_compact_graphs", None)
+                if capture_compact is not None and self._capture_mem_samples is None:
+                    capture_compact()
 
         # Upstream captures the draft immediately after this facade returns.
         # Keep its state bound to the terminal virtual stage, not the physical
@@ -295,6 +305,9 @@ class SawtoothProfileRuntime(SawtoothRunnerRuntime):
             inputs, carry = self._allocate_stage_inputs(model)
             view = SimpleNamespace(model_state=state, attn_groups=[])
             self.stages[stage.round_id] = SawtoothStageResources(stage, model, view, inputs, carry, None)
+            # Dummy setup on physical PP1 slices its first local carry.
+            if stage.round_id == 0 and not runner.is_first_pp_rank and local_stage_rows(runner.vllm_config):
+                runner.intermediate_tensors = carry
 
     def refresh_shared_state(self):
         for resource in self.stages.values():

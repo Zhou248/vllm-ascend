@@ -28,6 +28,7 @@ from vllm.v1.outputs import AsyncModelRunnerOutput
 from vllm_ascend import envs
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.utils import create_hccl_pg_options, enable_sp
+from vllm_ascend.worker.v2.saw_ced_carry import active_carry, negotiate_window, plan_carry, prefix_views
 from vllm_ascend.worker.v2.sawtooth_graph import stage_output_to_lease
 
 
@@ -200,6 +201,14 @@ def pcp_transport_num_tokens(output, runner):
     return manager.get_sawtooth_transport_extent(counts, prefilling, np.asarray(starts), widths)
 
 
+def _transport_view(buffer: torch.Tensor, rows: int) -> torch.Tensor:
+    if rows <= buffer.shape[0]:
+        return buffer[:rows]
+    # An exceptional unpartitioned extent may still fit the global scheduler
+    # budget. The transfer owns this exact-size allocation through its fences.
+    return buffer.new_empty((rows, *buffer.shape[1:]))
+
+
 class SawtoothTransport:
     def __init__(self, vllm_config: Any, device: torch.device):
         _validate_nonblocking_hccl()
@@ -267,10 +276,38 @@ class SawtoothTransport:
         # Serving commands use stream events and never synchronize the host.
         torch.npu.current_stream(self.device).synchronize()
 
-    def initialize_buffers(self, model: Any) -> None:
+    def initialize_buffers(self, model: Any, pcp_manager=None) -> None:
         """Reserve every continuation's buffers before KV memory profiling."""
         self.schema = model.get_sawtooth_carry_schema
+        self.ced_window = negotiate_window(model, self)
         rows = self.max_tokens
+        spec = self.config.speculative_config
+        if (
+            pcp_manager is not None
+            and pcp_manager.dcp_world_size == 1
+            and (spec is None or (spec.method == "dspark" and not spec.enable_adaptive_verification))
+        ):
+            # DualChunkSwap assigns at most 2*ceil(q/(2*P)) rows per
+            # prefill request locally. A verification can contribute every
+            # draft position plus its target row to the same PCP rank.
+            pcp = pcp_manager.pcp_world_size
+            n = self.config.scheduler_config.max_num_seqs
+            if spec is not None and spec.num_speculative_tokens == 3 and pcp > 1:
+                # Fixed DSpark-3, DCP=1. Each prefill adds at most
+                # (2P-1)/P rows above its fair share (two rounded chunks).
+                # A decode adds at most 4(P-1)/P on its owner. With sharding
+                # only ceil(d/P) of d decodes can belong to the same rank.
+                # The first owner adds at most 4(P-1) numerator units.
+                # Each additional owner needs P more requests, costing
+                # P(2P-1) >= 4(P-1) units of prefill slack.
+                extra = 4 * (pcp - 1) * n
+                if getattr(pcp_manager, "shard_decode_requests", False):
+                    # P >= 2 implies 4(P-1) > 2P-1: one decode is the larger bound.
+                    extra = (2 * pcp - 1) * (n - 1) + 4 * (pcp - 1)
+            else:
+                per_request = max(2, 1 + spec.num_speculative_tokens) if spec is not None else 2
+                extra = per_request * n * pcp
+            rows = min(rows, (rows + extra + pcp - 1) // pcp)
         for slot in range(self.capacity):
             for round_id in range(self.plan.virtual_size):
                 group_id = round_id * self.size + self.rank
@@ -323,7 +360,7 @@ class SawtoothTransport:
                 raise RuntimeError("Transport slot reused before its terminal communication fence")
             if previous.consumer_done is not None:
                 torch.npu.current_stream(self.device).wait_event(previous.consumer_done)
-        values = {name: tensor[:num_tokens] for name, tensor in self.buffers[key].items()}
+        values = {name: _transport_view(tensor, num_tokens) for name, tensor in self.buffers[key].items()}
         return key, values
 
     def _wire_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -331,15 +368,23 @@ class SawtoothTransport:
             return tensor.reshape(self.tp.world_size, -1)[self.tp.rank_in_group]
         return tensor
 
-    def _post_receive(self, command: SawtoothExecution, round_id: int, num_tokens: int, channel: str) -> _Transfer:
+    def _post_receive(
+        self, command: SawtoothExecution, round_id: int, num_tokens: int, channel: str, *, compact=0
+    ) -> _Transfer:
         self._sequence(channel, "recv", command)
         stream = self.recv_streams[channel]
         with torch.npu.stream(stream):
             key, tensors = self._buffer(command, round_id, "recv", num_tokens)
+            if compact:
+                if self.rank != 1 or channel != "ordinary" or round_id != 1:
+                    raise RuntimeError("Invalid compact receive edge")
+                tensors = prefix_views(tensors, compact)
             wires = {}
             for name, tensor in tensors.items():
                 if self.tp is not None and self.tp.world_size > 1 and tensor.numel() % self.tp.world_size == 0:
-                    wires[name] = self.recv_wire_buffers[key][name][: tensor.numel() // self.tp.world_size]
+                    wires[name] = _transport_view(
+                        self.recv_wire_buffers[key][name], tensor.numel() // self.tp.world_size
+                    )
                 else:
                     wires[name] = tensor
             source = self.size - 1 if channel == "wrap" else self.rank - 1
@@ -366,10 +411,15 @@ class SawtoothTransport:
                 _stream_dependency(handle)
         return IntermediateTensors(transfer.tensors)
 
-    def _send(self, command: SawtoothExecution, output: IntermediateTensors, num_tokens: int) -> None:
+    def _send(self, command: SawtoothExecution, output: IntermediateTensors, num_tokens: int, *, compact=0) -> None:
         channel = "wrap" if self.rank == self.size - 1 else "ordinary"
         self._sequence(channel, "send", command)
         key, tensors = self._buffer(command, command.round_id, "send", num_tokens)
+        if compact:
+            if self.rank != 0 or channel != "ordinary" or command.round_id != 1:
+                raise RuntimeError("Invalid compact send edge")
+            tensors = prefix_views(tensors, compact)
+            output = IntermediateTensors(prefix_views(output.tensors, compact))
         lease = IntermediateTensors(tensors)
         check_intermediate_tensors(output.tensors, intermediate_tensor_specs(lease, frozenset()))
         stage_output_to_lease(output, lease)
@@ -414,6 +464,8 @@ class SawtoothTransport:
         if not 0 <= num_tokens <= self.max_tokens:
             raise ValueError("Sawtooth token count exceeds its reserved buffers")
         self.ledger.accept(command)
+        carry = plan_carry(self, scheduler_output, runner, num_tokens)
+        compact = carry.width if carry is not None else 0
         incoming = None
         if num_tokens:
             if self.rank == 0:
@@ -426,7 +478,7 @@ class SawtoothTransport:
                     ):
                         raise ValueError("Wrap receive does not match the continuation")
             else:
-                incoming = self._post_receive(command, command.round_id, num_tokens, "ordinary")
+                incoming = self._post_receive(command, command.round_id, num_tokens, "ordinary", compact=compact)
         intermediate = None
         if incoming is not None:
             # Match native PP: prepare KV/metadata while receive is in flight.
@@ -436,7 +488,11 @@ class SawtoothTransport:
                 incoming.tensors,
                 comm_postprocess=[lambda: self._consume(incoming)],
             )
-        output = runner.execute_sawtooth_round(scheduler_output, intermediate)
+        if carry is None:
+            output = runner.execute_sawtooth_round(scheduler_output, intermediate)
+        else:
+            with active_carry(carry):
+                output = runner.execute_sawtooth_round(scheduler_output, intermediate)
         if incoming is not None:
             incoming.consumer_done = torch.npu.Event()
             incoming.consumer_done.record(torch.npu.current_stream(self.device))
@@ -444,7 +500,7 @@ class SawtoothTransport:
         if num_tokens and not is_model_exit:
             if not isinstance(output, IntermediateTensors):
                 raise TypeError("Non-final sawtooth stage must return IntermediateTensors")
-            self._send(command, output, num_tokens)
+            self._send(command, output, num_tokens, compact=compact)
         elif output is not None:
             raise TypeError("Final sawtooth stage must retain its output for sampling")
         if num_tokens and self.rank == 0 and not command.is_last_round:

@@ -44,3 +44,7 @@ The scheduler can balance adjacent prefill chunks and plan a decode partner
 at the phase boundary. It cannot move a request ahead of its previous
 sample. The implementation keeps graph admission separate from chunk
 selection. The optional fused preparation paths have per-operation guards.
+
+Review the [runtime settings](../../developer_guide/sawtooth_runtime_config.md)
+and the A5 DSpark example in `examples/sawtooth` before enabling these
+options. Validate the model, graph buckets and topology on the target NPUs.

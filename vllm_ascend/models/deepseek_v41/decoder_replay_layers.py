@@ -28,6 +28,10 @@ class AscendDecoderReplayLayers:
         write_batch_kv: Callable[..., None] | None = None,
         first_swa_prefix: str | None = None,
     ) -> None:
+        self.supports_ced_transfer = True
+        self._ced_carry = None
+        self.compact_graphs = {}
+        self.capture_compact_graphs = None
         self.window = window
         self.run_layers = run_layers
         self.row_buffers = row_buffers
@@ -81,6 +85,9 @@ class AscendDecoderReplayLayers:
                 pre_mix.new_zeros(pre_mix.shape),
                 *(hidden_states.new_zeros((positions.shape[0], hidden_states.shape[-1])) for _ in range(num_late_aux)),
             )
+        carry = getattr(self, "_ced_carry", None)
+        if carry is not None:
+            carry.check(self)
         if self.rows is None:
             if self.context_factory is not None:
                 # A peer DP replica compacted its batch. Keep our original PCP
@@ -106,6 +113,13 @@ class AscendDecoderReplayLayers:
                 if state is None:
                     replay_states.append(None)
                     continue
+                if carry is not None and carry.group == 3 and index < 2:
+                    # G2 transmitted valid rows in the same PCP-local order.
+                    # Positions, IDs, shared cache and auxiliary states remain full.
+                    if state.shape[0] < carry.width:
+                        raise RuntimeError("Short CED activation")
+                    replay_states.append(state[: carry.width])
+                    continue
                 sharded = self.sequence_parallel and index != 2
                 if sharded:
                     state = tensor_model_parallel_all_gather(state, dim=0)
@@ -116,7 +130,10 @@ class AscendDecoderReplayLayers:
                     padding = self.num_padded_rows - state.shape[0]
                     state = torch.cat((state, state.new_zeros((padding, *state.shape[1:]))))
                 replay_states.append(state)
-            row_outputs = self.run_layers(*replay_states)
+            if self.compact_graphs:
+                row_outputs = self.run_layers(*replay_states, compact_graphs=self.compact_graphs)
+            else:
+                row_outputs = self.run_layers(*replay_states)
             for buffer in self.output_row_buffers:
                 # Clone before clearing: packed values may overlap their final rows.
                 values = buffer[: self.num_actual_rows].clone()
@@ -130,7 +147,14 @@ class AscendDecoderReplayLayers:
                 if sharded:
                     row_output = tensor_model_parallel_all_gather(row_output, dim=0)
                 output = row_output.new_zeros((positions.shape[0], *row_output.shape[1:]))
-                output.index_copy_(0, rows[: self.num_actual_rows], row_output[: self.num_actual_rows])
+                if carry is not None and carry.group == 2 and index < 2:
+                    # Preserve the custom op fake shape and zero padding. Only
+                    # this prefix leaves the stage, never a restored sparse layout.
+                    if row_output.shape[0] != carry.width:
+                        raise RuntimeError("Unexpected G2 replay width")
+                    output[: self.num_actual_rows].copy_(row_output[: self.num_actual_rows])
+                else:
+                    output.index_copy_(0, rows[: self.num_actual_rows], row_output[: self.num_actual_rows])
                 if sharded:
                     tp = get_tp_group()
                     output = output.chunk(tp.world_size)[tp.rank_in_group]
@@ -235,6 +259,21 @@ def make_decoder_replay(
             write_batch_kv=write_batch_kv,
             first_swa_prefix=first_swa_prefix,
         )
+        if (
+            stage is not None
+            and parallel.tensor_parallel_size == 1
+            and parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 8
+            and speculative is None
+            and (getattr(config, "additional_config", None) or {})
+            .get("ascend_host_submit", {})
+            .get("ced_compact_piecewise", False)
+        ):
+            from .compact_layer_graphs import capture_compact_layers
+
+            replay.capture_compact_graphs = partial(
+                capture_compact_layers, model, range(replay_start, end), replay.compact_graphs
+            )
         replay.start_layer = replay_start
         replay.sequence_parallel = model.use_sequence_parallel
         ratios = getattr(model.config, "compress_ratios", None)

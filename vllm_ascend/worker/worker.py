@@ -1005,7 +1005,9 @@ class NPUWorker(GPUWorker):
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
         if self._sawtooth_transport is not None:
-            self._sawtooth_transport.initialize_buffers(self.model_runner.model)
+            self._sawtooth_transport.initialize_buffers(
+                self.model_runner.model, getattr(self.model_runner, "pcp_manager", None)
+            )
 
         if self.worker_sentinel is not None:
             self.worker_sentinel.init_num_local_experts()

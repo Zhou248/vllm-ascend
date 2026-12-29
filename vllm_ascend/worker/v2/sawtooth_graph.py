@@ -51,7 +51,10 @@ class SawtoothAclGraphManager(ModelAclGraphManager):
     ):
         self.stage = stage
         self.stage_model = model
-        scope = GraphParamsScope((plan_version, stage.group_id), current_platform.graph_pool_handle())
+        pool = getattr(model_runner, "saw_shared_pool", None)
+        if pool is None:
+            pool = current_platform.graph_pool_handle()
+        scope = GraphParamsScope((plan_version, stage.group_id), pool)
         super().__init__(
             vllm_config,
             device,

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.config import VllmConfig
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.sequence import IntermediateTensors
 from vllm.v1.layered_pp.config import SawtoothConfig, StagePlan
 from vllm.v1.layered_pp.protocol import SawtoothExecution
@@ -243,9 +243,9 @@ def test_round_completion_waits_for_compute_and_send_without_fencing_compute_str
     cmd = command(plan, 0, 0, 0)
     tensor = torch.zeros(3, 1)
     incoming = sawtooth_transport._Transfer(cmd, {"hidden": tensor}, {}, [])
-    monkeypatch.setattr(transport, "_post_receive", lambda *_: incoming)
+    monkeypatch.setattr(transport, "_post_receive", lambda *_, **kwargs: incoming)
 
-    def send(*_):
+    def send(*_, **kwargs):
         transport.transfers[0, 0, "send"] = sawtooth_transport._Transfer(cmd, {"hidden": tensor}, {}, [SendWork()])
 
     monkeypatch.setattr(transport, "_send", send)
@@ -360,8 +360,8 @@ def test_sharding_uses_numel_divisibility_and_preserves_unsharded_tensor():
     assert transport._wire_tensor(replicated) is replicated
 
 
-@pytest.mark.parametrize("count", [1, 4, 7])
-def test_receive_gather_storage_and_fences(monkeypatch, count):
+@pytest.mark.parametrize("count, exceptional", [(1, False), (4, False), (7, False), (7, True), (8, True)])
+def test_receive_gather_storage_and_fences(monkeypatch, count, exceptional):
     stream = Stream()
     monkeypatch.setattr(
         torch, "npu", SimpleNamespace(stream=lambda value: value, current_stream=lambda device: stream), raising=False
@@ -375,7 +375,12 @@ def test_receive_gather_storage_and_fences(monkeypatch, count):
             "input_ids": ((tokens,), torch.int32),
         }
     )
-    transport.initialize_buffers(model)
+    if exceptional:
+        transport.max_tokens = 16
+        transport.config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=1), speculative_config=None)
+        transport.initialize_buffers(model, SimpleNamespace(pcp_world_size=8, dcp_world_size=1))
+    else:
+        transport.initialize_buffers(model)
     reserved = transport.reserved_bytes
     targets = {
         torch.float32: torch.arange(count * 8, dtype=torch.float32).reshape(count, 8),
@@ -405,7 +410,8 @@ def test_receive_gather_storage_and_fences(monkeypatch, count):
     monkeypatch.setattr(torch.distributed, "irecv", receive)
     monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
     monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: pytest.fail("Hot receive/gather allocated a tensor"))
-    monkeypatch.setattr(torch.Tensor, "new_empty", lambda *a, **kw: pytest.fail("Unexpected overflow allocation"))
+    if not exceptional:
+        monkeypatch.setattr(torch.Tensor, "new_empty", lambda *a, **kw: pytest.fail("Unexpected overflow allocation"))
     cmd = command(plan, 0, 0, 0)
     transfer = transport._post_receive(cmd, 0, count, "ordinary")
     incoming = transport._consume(transfer)
@@ -576,8 +582,8 @@ def test_receive_wait_follows_preparation_and_precedes_activation_read(monkeypat
     transfer = sawtooth_transport._Transfer(
         cmd, {"hidden": tensor}, {"hidden": wire}, [SimpleNamespace(wait=lambda: events.append("recv_wait"))]
     )
-    monkeypatch.setattr(transport, "_post_receive", lambda *_args: transfer)
-    monkeypatch.setattr(transport, "_send", lambda *_args: events.append("send"))
+    monkeypatch.setattr(transport, "_post_receive", lambda *_args, **kwargs: transfer)
+    monkeypatch.setattr(transport, "_send", lambda *_args, **kwargs: events.append("send"))
     if wire_sharded:
         transport.tp = object()
 
@@ -630,6 +636,26 @@ def test_pcp8_partition_preserves_all_real_tokens(counts, prefills):
     expected = int(counts.sum())
     assert sum(extents) == expected
     assert max(extents) == manager.get_num_tokens_for_dispatch(counts, prefills)
+
+
+@pytest.mark.parametrize(
+    "dcp,spec,rows",
+    [(1, None, 2176), (2, None, 16384), (1, SpeculativeConfig(method="ngram", num_speculative_tokens=7), 16384)],
+)
+def test_pcp_transport_reserves_local_rows_for_three_slots(dcp, spec, rows):
+    plan = StagePlan.build(SawtoothConfig(True, 2), 4, 2)
+    transport = make_transport(plan, 0, slots=3)
+    transport.tp = SimpleNamespace(world_size=2)
+    transport.max_tokens = 16384
+    transport.config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=64), speculative_config=spec)
+    manager = SimpleNamespace(pcp_world_size=8, dcp_world_size=dcp)
+    model = SimpleNamespace(get_sawtooth_carry_schema=lambda edge, n: {"x": ((n, 3), torch.float32)})
+    transport.initialize_buffers(model, manager)
+    buffers = [pool["x"] for pool in transport.buffers.values()]
+    assert len(buffers) == 9
+    assert len({t.data_ptr() for t in buffers}) == 9
+    assert all(t.shape == (rows, 3) for t in buffers)
+    assert all(pool["x"].numel() == rows * 3 // 2 for pool in transport.recv_wire_buffers.values())
 
 
 @pytest.mark.parametrize(
@@ -688,3 +714,27 @@ def test_pcp_transport_extent_matches_current_partition(counts, starts, prompt_l
     assert rows <= 2176
     if replicated_rows:
         assert rows == replicated_rows
+
+
+@pytest.mark.parametrize(
+    "sharded,adaptive,dcp,width,rows",
+    [
+        (True, False, 1, 3, 4770),
+        (False, False, 1, 3, 5248),
+        (True, True, 1, 3, 16384),
+        (True, False, 2, 3, 16384),
+        (True, False, 1, 4, 6016),
+    ],
+)
+def test_dspark_transport_rows(sharded, adaptive, dcp, width, rows):
+    plan = StagePlan.build(SawtoothConfig(True, 2), 4, 2)
+    transport = make_transport(plan, 0, slots=3)
+    transport.tp = None
+    transport.max_tokens = 16384
+    spec = SimpleNamespace(method="dspark", num_speculative_tokens=width, enable_adaptive_verification=adaptive)
+    transport.config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=384), speculative_config=spec)
+    manager = SimpleNamespace(pcp_world_size=4, dcp_world_size=dcp, shard_decode_requests=sharded)
+    model = SimpleNamespace(get_sawtooth_carry_schema=lambda edge, n: {"x": ((n, 3), torch.float32)})
+    transport.initialize_buffers(model, manager)
+    assert transport.reserved_bytes == 9 * rows * 3 * 4
+    assert len({v["x"].data_ptr() for v in transport.buffers.values()}) == 9

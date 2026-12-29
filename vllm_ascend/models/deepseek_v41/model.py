@@ -1451,6 +1451,11 @@ class DeepseekV41DecoderLayer(nn.Module):
         x, _ = self._prepare_attention_input(hidden_states, pre_mix)
         self.self_attn.write_kv(x)
 
+    def prepare_compact_ffn(self, x, residual, attn_mixes: MHCMixes):
+        residual = self.hc_post(x, residual, attn_mixes.post, attn_mixes.comb)
+        x, post, comb, pre = self.hc_pre(residual, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, attn_mixes.pre)
+        return residual, self.post_attention_layernorm(x), post, comb, pre
+
     def forward(
         self,
         positions,
@@ -1614,14 +1619,23 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             boundaries = sawtooth_cache_boundaries(topology, self.sawtooth_plan.stages)
             self.stage_transports = nn.ModuleDict()
             self.stage_states = {}
+            from vllm_ascend.worker.v2.sawtooth_memory import local_stage_rows
+
+            compact_rows = local_stage_rows(vllm_config)
             self.stage_cache_layer_names = {}
             for stage in self.sawtooth_plan.local_stages(get_pp_group().rank_in_group):
                 group = stage.group_id
-                shared = DeepseekV41SharedAttentionState(
-                    torch.empty_like(self.topk_indices_buffer),
-                    torch.empty_like(candidate_buffer),
-                    torch.empty_like(candidate_lengths),
-                    torch.empty_like(topk_lengths),
+                # The first local stage owns the physical model scratch.
+                # Other stages, including the DSpark terminal, stay disjoint.
+                shared = (
+                    self.shared_attention_state
+                    if compact_rows and stage.round_id == 0
+                    else DeepseekV41SharedAttentionState(
+                        torch.empty_like(self.topk_indices_buffer),
+                        torch.empty_like(candidate_buffer),
+                        torch.empty_like(candidate_lengths),
+                        torch.empty_like(topk_lengths),
+                    )
                 )
                 self.stage_states[group] = shared
                 for layer in self.layers[stage.start_layer : stage.end_layer]:
@@ -1790,6 +1804,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 vllm_config.compilation_config.max_cudagraph_capture_size or 0,
             )
+            if self.sawtooth_plan is not None and compact_rows:
+                # PCP hashes global IDs but materializes only local lookups.
+                self._engram_max_tokens = compact_rows
             rotation_path = get_rotation_path(vllm_config)
             self.engram_rotated = rotation_path is not None
             engram_rotation = torch.eye(32, device=self.device)
@@ -2772,6 +2789,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         image_token_mask=None,
         *,
         layer_range=None,
+        compact_graphs=None,
     ):
         aux = []
         mhc_state = DecoderMHCState(image_token_mask=image_token_mask)
@@ -2784,17 +2802,21 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 if self.use_sequence_parallel:
                     residual = sp_all_gather(residual)[: positions.shape[0]]
                 aux.append(residual)
-            next_idx = layer_idx + 1
-            next_layer = self.layers[next_idx] if next_idx < layer_range.stop else None
-            hidden_states, pre_mix = layer(
-                positions,
-                hidden_states,
-                pre_mix,
-                None,
-                input_ids=input_ids,
-                next_layer=next_layer,
-                mhc_state=mhc_state,
-            )
+            graph = compact_graphs.get((layer_idx, hidden_states.shape[0])) if compact_graphs else None
+            if graph is not None and graph.supports(hidden_states, pre_mix):
+                hidden_states, pre_mix = graph.run(positions, hidden_states, pre_mix, input_ids)
+            else:
+                next_idx = layer_idx + 1
+                next_layer = self.layers[next_idx] if next_idx < layer_range.stop else None
+                hidden_states, pre_mix = layer(
+                    positions,
+                    hidden_states,
+                    pre_mix,
+                    None,
+                    input_ids=input_ids,
+                    next_layer=next_layer,
+                    mhc_state=mhc_state,
+                )
         return hidden_states, pre_mix, *aux
 
 

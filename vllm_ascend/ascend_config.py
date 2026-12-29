@@ -2471,7 +2471,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
 
     if is_sawtooth_enabled(vllm_config):
         # Scoped to Sawtooth: native defaults and compilation mode are unchanged.
-        submit = {field.name: True for field in dataclasses.fields(HostSubmitConfig)}
+        submit = {
+            field.name: True for field in dataclasses.fields(HostSubmitConfig) if field.name != "ced_compact_piecewise"
+        }
         submit.update(kwargs.get("ascend_host_submit", {}))
         kwargs["ascend_host_submit"] = submit
     unknown_keys = sorted(set(kwargs) - AscendConfig.__dataclass_fields__.keys())

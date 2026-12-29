@@ -25,3 +25,4 @@ class HostSubmitConfig:
     fused_target_metadata: StrictBool = False
     fused_pcp_block_tables: StrictBool = False
     fused_rope_gather: StrictBool = False
+    ced_compact_piecewise: StrictBool = False
