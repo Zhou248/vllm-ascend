@@ -16,4 +16,11 @@ class HostSubmitConfig:
     """
 
     batch_seq_lens: StrictBool = False
+    direct_shared_add: StrictBool = False
     batch_positions: StrictBool = False
+    packed_inputs: StrictBool = False
+    fused_input_prepare: StrictBool = False
+    fused_draft_prepare: StrictBool = False
+    fused_target_metadata: StrictBool = False
+    fused_pcp_block_tables: StrictBool = False
+    fused_rope_gather: StrictBool = False

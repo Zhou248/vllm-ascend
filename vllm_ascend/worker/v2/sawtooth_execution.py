@@ -14,6 +14,7 @@ class _StageCarry:
 
     def __init__(self, handler):
         self.handler = handler
+        self.output = None
 
     def __getattr__(self, name):
         return getattr(self.handler, name)
@@ -26,6 +27,7 @@ class _StageCarry:
         return output
 
     def send_positions(self, output, positions):
+        self.output = output
         return output
 
 
@@ -150,6 +152,7 @@ def execute_round(runner, output, intermediate):
         rows, positions = spec_positions
         states.num_computed_tokens.gpu.index_copy_(0, rows, positions)
     runner.pp_handler.batch_id = execution.batch_id
+    local_tokens = None
     with runtime.activate(execution.round_id):
         split = getattr(output, "sawtooth_decode_graph_size", 0)
         if split:
@@ -162,6 +165,16 @@ def execute_round(runner, output, intermediate):
         runner._sawtooth_active = True
         try:
             result = runner.execute_model(output, intermediate)
+            pcp_manager = getattr(runner, "pcp_manager", None)
+            if isinstance(result, IntermediateTensors) and pcp_manager is not None:
+                # Native PP slices to this rank's real rows. PCP transports
+                # the maximum local extent, including on an empty rank.
+                if carry.output is not None:
+                    result = carry.output
+                local_tokens = pcp_manager.get_num_tokens_for_dispatch(
+                    pcp_manager.global_batch.num_scheduled_tokens,
+                    pcp_manager.global_batch.is_prefilling_np,
+                )
         finally:
             if split:
                 runner.cudagraph_manager.split_graph_size = 0
@@ -172,6 +185,8 @@ def execute_round(runner, output, intermediate):
         runner.pp_handler.complete_round(execution.round_id, steps)
     if execution.is_last_round:
         runner.pp_handler.sample_steps = steps
+    if local_tokens is not None:
+        return result[:local_tokens]
     return result
 
 

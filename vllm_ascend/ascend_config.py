@@ -2424,6 +2424,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         # Upstream pipeline planning and per-stage compile cache identity.
         # Preserve these on VllmConfig; they are not AscendConfig fields.
         "sawtooth_pipeline",
+        "pp_transport",
         "sawtooth_stage_identity",
         # Consumed in derive_and_validate as the SP MoE switch. Not an
         # AscendConfig field, so strip it before extra="forbid" validation.

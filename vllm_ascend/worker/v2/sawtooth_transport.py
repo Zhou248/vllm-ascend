@@ -11,6 +11,7 @@ each other or the sampled-token communicator.
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import torch
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.distributed.pp_transport import (
@@ -152,6 +153,51 @@ def _validate_nonblocking_hccl() -> None:
         value = envs.HCCL_BLOCKING_WAIT
     if value not in (None, "0"):
         raise ValueError("Sawtooth requires nonblocking HCCL Work.wait; set TORCH_HCCL_BLOCKING_WAIT=0")
+
+
+def pcp_transport_num_tokens(output, runner):
+    """Match PCP dispatch's local extent before posting a stage receive."""
+    manager = getattr(runner, "pcp_manager", None)
+    if manager is None or not output.total_num_scheduled_tokens:
+        return output.total_num_scheduled_tokens
+    new_lengths = {data.req_id: len(data.prefill_token_ids) for data in output.scheduled_new_reqs}
+    counts, prefilling, starts = [], [], []
+    spec = manager.vllm_config.speculative_config
+    dspark = manager.dcp_world_size == 1 and getattr(spec, "method", None) == "dspark"
+    items = output.num_scheduled_tokens.items()
+    if dspark and manager.shard_decode_requests:
+        # PCP assigns ownership by decode ordinal. Equal-width queries are
+        # order-independent. For mixed widths follow the runner's stable order.
+        sizes = output.num_scheduled_tokens
+        if min(sizes.values()) != max(sizes.values()):
+            from vllm.v1.layered_pp.input_plan import get_cpu_input_plan
+            from vllm.v1.worker.gpu.model_runner import sort_batch_req_ids
+
+            plan = get_cpu_input_plan(output, runner.decode_query_len)
+            ids = (
+                plan[0]
+                if plan is not None
+                else sort_batch_req_ids(sizes, output.scheduled_spec_decode_tokens, runner.decode_query_len)
+            )
+            items = [(rid, sizes[rid]) for rid in ids]
+    for rid, count in items:
+        prompt_len = new_lengths.get(rid)
+        if prompt_len is None:
+            index = runner.req_states.req_id_to_index[rid]
+            prompt_len = runner.req_states.prefill_len.np[index]
+        counts.append(count)
+        start = output.sawtooth_request_steps[rid].token_start
+        starts.append(start)
+        prefilling.append(start < prompt_len)
+    counts = np.asarray(counts, dtype=np.int32)
+    prefilling = np.asarray(prefilling, dtype=np.bool_)
+    if manager.dcp_world_size != 1 or (spec is not None and not dspark):
+        return manager.get_num_tokens_for_dispatch(counts, prefilling)
+    drafts = output.scheduled_spec_decode_tokens if dspark else None
+    widths = None
+    if drafts and prefilling.any():
+        widths = np.fromiter((len(drafts.get(rid, ())) for rid, _ in items), np.int32, len(counts))
+    return manager.get_sawtooth_transport_extent(counts, prefilling, np.asarray(starts), widths)
 
 
 class SawtoothTransport:
@@ -364,7 +410,7 @@ class SawtoothTransport:
         command = scheduler_output.sawtooth_execution
         if not isinstance(command, SawtoothExecution):
             raise TypeError("Sawtooth execution requires a typed round command")
-        num_tokens = scheduler_output.total_num_scheduled_tokens
+        num_tokens = pcp_transport_num_tokens(scheduler_output, runner)
         if not 0 <= num_tokens <= self.max_tokens:
             raise ValueError("Sawtooth token count exceeds its reserved buffers")
         self.ledger.accept(command)

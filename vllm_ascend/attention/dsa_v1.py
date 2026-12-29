@@ -1347,7 +1347,8 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         assert self.num_actual_tokens is not None
         num_reqs = common.num_reqs
         actual_reqs = num_reqs if num_actual_reqs is None else min(num_actual_reqs, num_reqs)
-        self.block_table[actual_reqs:num_reqs].zero_()
+        if actual_reqs < num_reqs:
+            self.block_table[actual_reqs:num_reqs].zero_()
         self._device_metadata_tasks = ()
         return AscendDSAReqMetadata(
             block_table=self.block_table[:num_reqs],

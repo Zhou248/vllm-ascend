@@ -71,6 +71,7 @@ class SawtoothRunnerRuntime:
         if runner.ubatch_runner is not None:
             raise ValueError("Sawtooth stage runtime does not yet support microbatch graph execution")
         self._init_stages(runner)
+        parallel = runner.vllm_config.parallel_config
         self._max_full_descs_to_capture = None
         self._capture_mem_samples = None
         profile_runtime = getattr(runner, "sawtooth_profile_runtime", None)
@@ -92,6 +93,24 @@ class SawtoothRunnerRuntime:
                 intermediate = profile.intermediate_tensors
             else:
                 input_buffers, intermediate = self._allocate_stage_inputs(model)
+            if runner.pcp_manager is not None:
+                from vllm.v1.worker.gpu.pcp_manager import maybe_build_pcp_manager
+
+                view.pcp_manager = maybe_build_pcp_manager(
+                    runner.vllm_config,
+                    runner.device,
+                    runner.supports_mm_inputs,
+                    runner.block_tables,
+                    cls=runner.pcp_manager_cls,
+                )
+                view.pcp_manager.set_runner_state(runner.vllm_config, runner.kv_cache_config, input_buffers)
+                if getattr(runner, "speculator", None) is not None:
+                    view.pcp_manager.set_speculator(runner.speculator)
+                view.model_state.pcp_manager = view.pcp_manager
+                view.pcp_manager.retain_prefill_replay_segments = (
+                    getattr(view.model_state, "decoder_replay_state", None) is not None
+                    and parallel.data_parallel_size == 1
+                )
             manager = SawtoothAclGraphManager(
                 runner.vllm_config,
                 runner.device,
@@ -224,15 +243,17 @@ class SawtoothRunnerRuntime:
             resource.manager._max_full_descs_to_capture = self._max_full_descs_to_capture
             resource.manager._capture_mem_samples = self._capture_mem_samples
             with self.activate(round_id):
+                pcp_manager = getattr(resource.view, "pcp_manager", None)
+                capture_inputs = pcp_manager.input_buffers if pcp_manager is not None else resource.input_buffers
                 resource.manager.capture(
                     resource.model,
                     resource.model_state,
-                    resource.input_buffers,
+                    capture_inputs,
                     resource.intermediate_tensors,
                     self.runner.block_tables,
                     resource.view.attn_groups,
                     self.runner.kv_cache_config,
-                    pcp_manager=None,
+                    pcp_manager=pcp_manager,
                     **capture_options,
                 )
 

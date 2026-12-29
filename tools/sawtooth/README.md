@@ -1,5 +1,15 @@
 # Layered PP checks
 
 Use the matching Layered PP implementation from the paired vLLM branch. The source check only reads files.
+Run the CPU suite after installing the vLLM and Ascend dependencies.
+Use `--full` for the upstream scheduler fixtures.
 
-Run `python tools/sawtooth/verify_baseline.py /path/to/vllm` before use.
+```bash
+python tools/sawtooth/verify_baseline.py /path/to/vllm
+python tools/sawtooth/check_cpu.py /path/to/vllm
+```
+
+Before deployment, compare against native PP on the same hardware.
+Check the generated tokens and speculative acceptance distributions, then
+compare TTFT, TPOT and throughput with identical cache and graph budgets.
+See [Layered PP](../../docs/source/user_guide/feature_guide/sawtooth_pipeline.md).

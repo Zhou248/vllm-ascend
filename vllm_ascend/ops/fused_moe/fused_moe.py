@@ -21,6 +21,7 @@ import weakref
 import torch
 import torch.nn.functional as F
 from vllm import envs
+from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
@@ -193,6 +194,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         self.hidden_size = moe_config.hidden_dim
         self._explicit_muls_add = (
             _explicit_muls_add_enabled() and self.routed_output_transform is None and self.routed_scaling_factor != 1.0
+        )
+        # Single-pair out-of-place add experiment; preserve the default route.
+        self._sawtooth_direct_shared_add = (
+            get_ascend_config().ascend_host_submit.direct_shared_add
+            and get_current_vllm_config().additional_config.get("sawtooth_pipeline", {}).get("enabled", False)
         )
 
         # Resolved once so the hot path never reads the config. See
@@ -460,7 +466,11 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             result = (
                 fused_output
                 if shared_output is None
-                else self._combine_shared_and_routed_output(shared_output, fused_output)
+                else (
+                    torch.add(shared_output, fused_output)
+                    if self._sawtooth_direct_shared_add
+                    else self._combine_shared_and_routed_output(shared_output, fused_output)
+                )
             )
 
         return result

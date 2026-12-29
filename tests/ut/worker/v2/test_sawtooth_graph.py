@@ -264,7 +264,9 @@ def test_profile_scope_needs_no_kv_metadata_and_preserves_dummy_query_flags():
     assert inputs.profile_cpp is False
 
 
-def test_executable_runtime_reuses_profile_state_and_buffer_addresses(monkeypatch):
+@pytest.mark.parametrize("with_pcp", [False, True])
+@pytest.mark.parametrize("pcp_size", [4, 8])
+def test_executable_runtime_reuses_profile_state_and_buffer_addresses(monkeypatch, with_pcp, pcp_size):
     stage = SimpleNamespace(group_id=2, round_id=0, is_first=False, is_last=False)
     plan = SimpleNamespace(
         plan_id="plan",
@@ -282,12 +284,20 @@ def test_executable_runtime_reuses_profile_state_and_buffer_addresses(monkeypatc
     )
     original = SimpleNamespace(sawtooth_plan=plan, get_sawtooth_stage=lambda _: model)
     runner = SimpleNamespace(
+        pcp_manager=object() if with_pcp else None,
+        supports_mm_inputs=False,
+        block_tables=object(),
+        pcp_manager_cls=object(),
         ubatch_runner=None,
         model=original,
         model_state=SimpleNamespace(),
         sawtooth_profile_runtime=SimpleNamespace(plan=plan, stages={0: profile}),
         jit_warmup_registry=SimpleNamespace(activate=lambda: nullcontext()),
-        vllm_config=SimpleNamespace(),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=2, prefill_context_parallel_size=pcp_size, tensor_parallel_size=1
+            )
+        ),
         device="cpu",
         kv_cache_config=object(),
         req_states=SimpleNamespace(req_id_to_index={}),
@@ -300,23 +310,42 @@ def test_executable_runtime_reuses_profile_state_and_buffer_addresses(monkeypatc
     )
     monkeypatch.setattr(sawtooth_runtime, "SawtoothAclGraphManager", lambda *args, **kwargs: object())
     monkeypatch.setattr(sawtooth_runtime, "AscendInputBuffers", Mock(side_effect=AssertionError("reallocation")))
+    import vllm.v1.worker.gpu.pcp_manager as pcp_module
+
+    class BoundPCP:
+        def set_runner_state(self, config, kv_config, buffers):
+            self.kv_cache_config = kv_config
+            self.global_input_buffers = buffers
+
+    built_pcp = BoundPCP()
+    monkeypatch.setattr(pcp_module, "maybe_build_pcp_manager", lambda *a, **kw: built_pcp)
     runtime = sawtooth_runtime.SawtoothRunnerRuntime(runner, CUDAGraphMode.FULL, 1)
     resource = runtime.stages[0]
     assert resource.model_state is state
     assert resource.input_buffers is profile.input_buffers
     assert resource.intermediate_tensors is profile.intermediate_tensors
 
+    if with_pcp:
+        assert resource.view.pcp_manager is built_pcp
+        assert resource.model_state.pcp_manager is built_pcp
+        assert built_pcp is not runner.pcp_manager
+        assert built_pcp.global_input_buffers is resource.input_buffers
+        assert built_pcp.kv_cache_config is runner.kv_cache_config
 
-def test_stage_capture_uses_replay_input_buffers():
+
+@pytest.mark.parametrize("with_pcp", [False, True])
+def test_stage_capture_uses_replay_input_buffers(with_pcp):
     runtime = object.__new__(sawtooth_runtime.SawtoothRunnerRuntime)
-    global_inputs = object()
+    global_inputs, local_inputs = object(), object()
     capture = Mock()
     resource = SimpleNamespace(
         model=object(),
         model_state=object(),
         input_buffers=global_inputs,
         intermediate_tensors=object(),
-        view=SimpleNamespace(attn_groups=[], pcp_manager=None),
+        view=SimpleNamespace(
+            attn_groups=[], pcp_manager=SimpleNamespace(input_buffers=local_inputs) if with_pcp else None
+        ),
         manager=SimpleNamespace(capture=capture),
     )
     runtime.__dict__.update(
@@ -330,7 +359,7 @@ def test_stage_capture_uses_replay_input_buffers():
         activate=lambda _: nullcontext(),
     )
     runtime.capture(runtime.original_model)
-    assert capture.call_args.args[2] is global_inputs
+    assert capture.call_args.args[2] is (local_inputs if with_pcp else global_inputs)
     assert capture.call_args.kwargs["pcp_manager"] is resource.view.pcp_manager
 
 

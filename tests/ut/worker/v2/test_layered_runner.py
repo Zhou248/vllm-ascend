@@ -68,3 +68,19 @@ def test_split_rejects_prefill(monkeypatch):
     monkeypatch.setattr(GPUModelRunner, "gather_batch_req_state", lambda *a: (NS(has_prefill=True), 1))
     with pytest.raises(RuntimeError, match="Invalid padded decode split"):
         runner.gather_batch_req_state(NS(sawtooth_decode_graph_size=4), False)
+
+
+def test_reuse_only_current_round_order(monkeypatch):
+    from vllm.v1.layered_pp.input_plan import build_cpu_input_plan
+
+    runner = object.__new__(NPUModelRunner)
+    runner.decode_query_len = 1
+    batch = NS(num_scheduled_tokens={"p": 3, "d": 1}, total_num_scheduled_tokens=4, scheduled_spec_decode_tokens={})
+    batch.sawtooth_cpu_input_plan = build_cpu_input_plan(batch)
+    assert runner._get_batch_req_ids(batch) == ["d", "p"]
+    runner._sawtooth_round = batch
+    monkeypatch.setattr(GPUModelRunner, "_get_batch_req_ids", Mock(side_effect=AssertionError("redundant sort")))
+    assert runner._get_batch_req_ids(batch) == ["d", "p"]
+    batch.num_scheduled_tokens["d"] = 2
+    with pytest.raises(RuntimeError, match="Stale CPU input plan"):
+        runner._get_batch_req_ids(batch)

@@ -121,7 +121,7 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.sawtooth.compat import is_sawtooth_enabled
+from vllm_ascend.sawtooth.compat import get_cpu_input_plan, is_sawtooth_enabled
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_replicated_indexer,
@@ -1058,6 +1058,13 @@ class NPUModelRunner(GPUModelRunner):
         if admitted is not scheduler_output or not getattr(self, "_sawtooth_active", False):
             raise RuntimeError("Missing active virtual round")
 
+    def _get_batch_req_ids(self, scheduler_output: SchedulerOutput) -> list[str]:
+        if getattr(self, "_sawtooth_round", None) is scheduler_output:
+            plan = get_cpu_input_plan(scheduler_output, self.decode_query_len)
+            if plan is not None:
+                return list(plan[0])
+        return super()._get_batch_req_ids(scheduler_output)
+
     def gather_batch_req_state(self, scheduler_output: SchedulerOutput, dummy_run: bool):
         batch_state, uniform_token_count = super().gather_batch_req_state(scheduler_output, dummy_run)
         if self.pcp_manager is not None:
@@ -1239,7 +1246,11 @@ class NPUModelRunner(GPUModelRunner):
         num_reqs_padded = max(num_reqs, graph_num_reqs or 0)
         query_start_loc_np: npt.NDArray[np.int32] = np.empty(self.max_num_reqs + 2, dtype=np.int32)
         query_start_loc_np[0] = 0
-        np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
+        cpu_plan = get_cpu_input_plan(scheduler_output, self.decode_query_len)
+        if cpu_plan is not None and tuple(req_ids) == tuple(cpu_plan[0]) and not adaptive_verification_active:
+            query_start_loc_np[: num_reqs + 1] = cpu_plan[2]
+        else:
+            np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
         # Pad for full CUDA graph mode.
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens

@@ -509,6 +509,60 @@ def test_startup_visits_matching_p2p_edges_before_early_receives(monkeypatch, pi
     )
 
 
+@pytest.mark.parametrize(
+    "pcp,query,expected",
+    [
+        (4, 10240, 2560),
+        (4, 5120, 1280),
+        (4, 4179, 1046),
+        (4, 1, 1),
+        (4, 7, 2),
+        (8, 10240, 1280),
+        (8, 5120, 640),
+        (8, 4179, 524),
+        (8, 1, 1),
+        (8, 7, 1),
+    ],
+)
+@pytest.mark.parametrize("cached", [False, True])
+def test_pcp_transport_uses_largest_rank_local_extent(pcp, query, expected, cached):
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+
+    manager = object.__new__(AscendPCPManager)
+    manager.shard_decode_requests = False
+    manager.pcp_world_size = pcp
+    manager.dcp_world_size = 1
+    manager.vllm_config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp, decode_context_parallel_size=1, pcp_shard_decode_requests=True
+        ),
+    )
+    # Pure prefill uses the inherited DualChunkSwap partition policy.
+    output = SimpleNamespace(
+        total_num_scheduled_tokens=query,
+        num_scheduled_tokens={"r": query},
+        scheduled_new_reqs=[SimpleNamespace(req_id="r", prefill_token_ids=list(range(query)))],
+        sawtooth_request_steps={"r": SimpleNamespace(token_start=0)},
+    )
+    runner = SimpleNamespace(
+        pcp_manager=manager,
+        req_states=SimpleNamespace(
+            req_id_to_index={"r": 0},
+            prefill_len=SimpleNamespace(np=[query * 2]),
+        ),
+    )
+    if cached:
+        output.scheduled_new_reqs = []
+        output.sawtooth_request_steps["r"].token_start = query
+    assert sawtooth_transport.pcp_transport_num_tokens(output, runner) == expected
+    if cached:
+        output.num_scheduled_tokens = {"r": 1}
+        output.total_num_scheduled_tokens = 1
+        output.sawtooth_request_steps["r"].token_start = query * 2
+        assert sawtooth_transport.pcp_transport_num_tokens(output, runner) == 1
+
+
 @pytest.mark.parametrize("wire_sharded", [False, True])
 def test_receive_wait_follows_preparation_and_precedes_activation_read(monkeypatch, wire_sharded):
     events = []
@@ -551,3 +605,86 @@ def test_receive_wait_follows_preparation_and_precedes_activation_read(monkeypat
         expected += ["gather", "gather_wait"]
     assert events == expected + ["copy", "send"]
     assert transfer.consumer_done is not None
+
+
+@pytest.mark.parametrize(
+    "counts,prefills",
+    [([10240], [True]), ([4179], [True]), ([7], [True]), ([1], [True]), ([10240, 8, 7], [True, False, True])],
+)
+def test_pcp8_partition_preserves_all_real_tokens(counts, prefills):
+    import numpy as np
+
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+
+    manager = object.__new__(AscendPCPManager)
+    manager.shard_decode_requests = True
+    manager.pcp_world_size = 8
+    manager.dcp_world_size = 1
+    manager.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=8, decode_context_parallel_size=1)
+    )
+    counts = np.asarray(counts, dtype=np.int32)
+    prefills = np.asarray(prefills, dtype=np.bool_)
+    extents = [sum(size for _, _, size in manager._iter_rank_chunks(rank, counts, prefills)) for rank in range(8)]
+    # PCP decode sharding assigns each request to one owner, including mixed batches.
+    expected = int(counts.sum())
+    assert sum(extents) == expected
+    assert max(extents) == manager.get_num_tokens_for_dispatch(counts, prefills)
+
+
+@pytest.mark.parametrize(
+    "counts,starts,prompt_lens,replicated_rows,drafts",
+    [
+        ([16384], [0], [131072], None, 0),
+        ([16195] + [3] * 63, [256] * 64, [131072] * 64, None, 0),
+        ([16321] + [1] * 63, [0] + [128] * 63, [131072] + [128] * 63, None, 0),
+        ([1, 4097, 1, 7, 1], [127, 0, 128, 1, 0], [128, 5000, 128, 32, 1], None, 0),
+        ([1] * 63, [128] * 63, [128] * 63, None, 0),
+        ([1], [128], [128], None, 0),
+        # The cached one-token extension is replicated on every PCP rank.
+        ([1, 7], [127, 0], [128, 512], 3, 0),
+        ([4, 7], [127, 0], [128, 512], 6, 3),
+    ],
+)
+def test_pcp_transport_extent_matches_current_partition(counts, starts, prompt_lens, replicated_rows, drafts):
+    import numpy as np
+
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+
+    manager = AscendPCPManager.__new__(AscendPCPManager)
+    manager.pcp_world_size, manager.dcp_world_size = (4 if replicated_rows else 8), 1
+    manager.shard_decode_requests = replicated_rows is None
+    manager.vllm_config = SimpleNamespace(speculative_config=SimpleNamespace(method="dspark") if drafts else None)
+    # A different batch was bound last, possibly with another request count.
+    manager._dispatch_prefill_runs_as_decode_np = np.ones(2, dtype=np.bool_)
+    ids = [str(i) for i in range(len(counts))]
+    output = SimpleNamespace(
+        total_num_scheduled_tokens=sum(counts),
+        num_scheduled_tokens=dict(zip(ids, counts)),
+        scheduled_new_reqs=[],
+        scheduled_spec_decode_tokens={ids[0]: [-1] * drafts} if drafts else {},
+        sawtooth_request_steps={rid: SimpleNamespace(token_start=n) for rid, n in zip(ids, starts)},
+    )
+    runner = SimpleNamespace(
+        pcp_manager=manager,
+        req_states=SimpleNamespace(
+            req_id_to_index={rid: i for i, rid in enumerate(ids)}, prefill_len=SimpleNamespace(np=prompt_lens)
+        ),
+    )
+    rows = sawtooth_transport.pcp_transport_num_tokens(output, runner)
+    lengths = np.array(counts)
+    phases = np.array(starts) < prompt_lens
+    state = SimpleNamespace(
+        has_prefill=bool(phases.any()),
+        is_prefilling_np=phases,
+        num_scheduled_tokens=lengths,
+        num_draft_tokens_np=np.array([drafts, 0]) if drafts else None,
+        num_computed_prefill_tokens_np=np.minimum(starts, prompt_lens),
+    )
+    state._replace = lambda **kw: SimpleNamespace(**(vars(state) | kw))
+    state = manager.prepare_pcp_batch_req_state(state)
+    manager.set_dispatch_batch_req_state(state)
+    assert rows == manager.get_num_tokens_for_dispatch(lengths, phases)
+    assert rows <= 2176
+    if replicated_rows:
+        assert rows == replicated_rows

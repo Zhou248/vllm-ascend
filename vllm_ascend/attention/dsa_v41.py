@@ -53,6 +53,7 @@ from vllm_ascend.core.kv_cache_interface import (
     get_kv_cache_compression_ratio,
 )
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.host_submit_config import HostSubmitConfig
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
@@ -63,6 +64,7 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.ops.triton.target_metadata_prepare import try_target_slots
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
@@ -343,6 +345,13 @@ def scatter_cache_sk(
     # A5 PP mirrors move packed bytes verbatim. The scatter operator accepts
     # signed 8-bit elements, so use same-size views without converting data.
     if cache.dtype == torch.uint8:
+        # arch35 ScatterNdUpdateSk SIMD stores 64-bit strides but reads
+        # 32-bit strides for large views with int32 coordinates. Match the
+        # offset width for packed long-KV mirrors. Page padding counts.
+        if indices.dtype == torch.int32 and cache.shape[-1] >= 128:
+            span = (cache.shape[0] - 1) * cache.stride(0) + cache.shape[1] * cache.shape[2]
+            if span >= 2**31 - 1:
+                indices = indices.to(torch.int64)
         cache = cache.view(torch.int8)
         updates = updates.view(torch.int8)
     torch.ops._C_ascend.npu_scatter_nd_update_sk(cache, indices, updates)
@@ -1054,6 +1063,14 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self.common_v41_batch_metadata: dict[Hashable, Any] = {}
         self.common_v41_smla_metadata: dict[Hashable, Any] = {}
         self._request_counts_metadata: dict[str, int] = {}
+        additional = getattr(vllm_config, "additional_config", None) or {}
+        host_submit = HostSubmitConfig(**additional.get("ascend_host_submit", {}))
+        self._fused_target_metadata = host_submit.fused_target_metadata and additional.get("sawtooth_pipeline", {}).get(
+            "enabled", False
+        )
+        self._fused_rope_gather = host_submit.fused_rope_gather and additional.get("sawtooth_pipeline", {}).get(
+            "enabled", False
+        )
         self._supports_device_ops = getattr(device, "type", "cpu") != "cpu"
         # Allocate both decode and prefill owners before graph capture.
         self._build_query_metadata = build_query_metadata
@@ -1431,6 +1448,21 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
                         coordinates_output=prepared_slots,
                         flat_output=prepared_flat_slots,
                     )
+                elif getattr(self, "_fused_target_metadata", False) and try_target_slots(
+                    active_slots,
+                    req.positions,
+                    common.query_start_loc,
+                    self._slot_mapping_2d[: req.num_input_tokens],
+                    self._flat_slot_mapping[: req.num_input_tokens],
+                    actual=req.num_actual_reqs,
+                    tokens=req.num_actual_tokens,
+                    ratio=req.compress_ratio if compressed else 1,
+                    block_size=req.storage_block_size,
+                    c2=compressed and req.compress_ratio == 2,
+                    skip=kwargs.get("skip_ring_state_update", False),
+                ):
+                    prepared_slots = self._slot_mapping_2d[: req.num_input_tokens]
+                    prepared_flat_slots = self._flat_slot_mapping[: req.num_input_tokens]
                 else:
                     if compressed and req.compress_ratio != 1:
                         active_slots = compressed_slot_mapping(active_slots, req.compress_ratio)
@@ -1487,7 +1519,11 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             if rope is None:
                 rope = self.common_v41_batch_metadata.get("rope")
             if rope is None:
-                rope = get_cos_and_sin_dsa(req.positions, use_cache=(req.num_prefills == 0 or full_graph_mode))
+                rope = get_cos_and_sin_dsa(
+                    req.positions,
+                    use_cache=(req.num_prefills == 0 or full_graph_mode),
+                    use_fused_gather=self._fused_rope_gather,
+                )
                 self.common_v41_batch_metadata["rope"] = rope
             req.cos, req.sin = rope
 

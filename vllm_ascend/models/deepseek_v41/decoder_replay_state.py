@@ -128,6 +128,32 @@ class _DecoderReplayPlan:
     decoder_replay_floor: np.ndarray | None = None
 
 
+def _compact_pcp_restore_indices(segments_by_rank, query_offsets, compact_offsets, rank_width):
+    """Map global tail rows into the padded rank-major layout produced by PCP."""
+    restore = np.empty(int(compact_offsets[-1]), dtype=np.int64)
+    total = 0
+    for rank, segments in enumerate(segments_by_rank):
+        cursor = 0
+        for segment in segments:
+            req = segment.global_batch_req_idx
+            kept = int(compact_offsets[req + 1] - compact_offsets[req])
+            tail = int(query_offsets[req + 1]) - kept
+            start = max(tail, segment.global_batch_slice.start)
+            count = segment.global_batch_slice.stop - start
+            if count <= 0:
+                continue
+            dst = int(compact_offsets[req]) + start - tail
+            src = rank * rank_width + cursor
+            restore[dst : dst + count] = np.arange(src, src + count, dtype=np.int64)
+            cursor += count
+        if cursor > rank_width:
+            raise ValueError("Compacted PCP rows exceed the rank's padded width")
+        total += cursor
+    if total != restore.size:
+        raise ValueError("PCP partition does not cover the compact rows")
+    return restore
+
+
 class DecoderReplayState:
     def __init__(self, config: VllmConfig, layers: AscendDecoderReplayLayers, device: torch.device) -> None:
         self.config = config
@@ -227,15 +253,24 @@ class DecoderReplayState:
                 for req, kept in enumerate(global_kept_lens)
             ]
         )
+        # Stage on the current stream so mixed-batch restore does not drain earlier work.
         global_rows = async_tensor_h2d(source_rows, device=self.rows.device)
-        local_rows = context.local_token_indices.index_select(0, self.rows[: self.num_actual_tokens])
-        padded_rows = torch.full(
-            (self.num_tokens,), global_batch.num_tokens, dtype=torch.int64, device=self.rows.device
-        )
-        padded_rows[: self.num_actual_tokens].copy_(local_rows)
-        gathered_rows = get_pcp_group().all_gather(padded_rows.contiguous(), dim=0)
-        order = torch.argsort(gathered_rows)
-        restore_idx = order[torch.searchsorted(gathered_rows[order], global_rows)]
+        query_offsets = async_tensor_h2d(global_offsets, device=self.rows.device)
+        segments = getattr(context, "replay_segments", None)
+        if segments is not None:
+            restore = _compact_pcp_restore_indices(
+                segments, global_batch.query_start_loc_np, global_offsets, self.num_tokens
+            )
+            restore_idx = async_tensor_h2d(restore, device=self.rows.device)
+        else:
+            local_rows = context.local_token_indices.index_select(0, self.rows[: self.num_actual_tokens])
+            padded_rows = torch.full(
+                (self.num_tokens,), global_batch.num_tokens, dtype=torch.int64, device=self.rows.device
+            )
+            padded_rows[: self.num_actual_tokens].copy_(local_rows)
+            gathered_rows = get_pcp_group().all_gather(padded_rows.contiguous(), dim=0)
+            order = torch.argsort(gathered_rows)
+            restore_idx = order[torch.searchsorted(gathered_rows[order], global_rows)]
         # replace keeps the runtime subclass, while mypy needs the base dataclass
         # to resolve its inherited fields.
         compact_batch = cast(
@@ -247,7 +282,7 @@ class DecoderReplayState:
                 num_scheduled_tokens=global_kept_lens,
                 num_computed_tokens_np=global_batch.seq_lens_np[:num_reqs] - global_kept_lens,
                 query_start_loc_np=global_offsets,
-                query_start_loc=async_tensor_h2d(global_offsets, device=self.rows.device),
+                query_start_loc=query_offsets,
                 input_ids=global_batch.input_ids.index_select(0, global_rows),
                 positions=global_batch.positions.index_select(0, global_rows),
                 max_query_len=int(global_kept_lens.max(initial=0)),
@@ -262,6 +297,7 @@ class DecoderReplayState:
             global_slot_mappings=context.global_slot_mappings.index_select(1, global_rows),
             # One index per retained global row restores the gathered keys.
             hidden_restore_idx=restore_idx,
+            replay_segments=None,
             padded_gather_idx=None,
             gathered_kv_write_mask=None,
         )

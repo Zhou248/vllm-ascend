@@ -13,10 +13,10 @@ import vllm
 
 # Source guard for the matching Layered PP interfaces.
 _EXPECTED = {
-    "v1/layered_pp/scheduling.py": "177bd4f35701499c317d581dcdabb2d6c12cc035dd31f207835ed05b89f85312",
-    "v1/layered_pp/engine.py": "a667455edff7fb8dc9510e2dda6a3ce9172c30890698f6c69f69ff78afda5b6d",
+    "v1/layered_pp/scheduling.py": "e134bf70374bed99f362180807b318db84efffd427cb6525d9bfe807dd755737",
+    "v1/layered_pp/engine.py": "4530c681c52724700aac4b9ed86d96fabd5e5e11c3d3b3c431e979780054391c",
     "v1/layered_pp/protocol.py": "13fe74f6e4e8555ed606875149ca90378041557a91ebaeb570738e68c82bca43",
-    "v1/layered_pp/config.py": "c8c3609105bce6ee104d0cde35f1abc8b622be5eca22eb8a01c4620551525b53",
+    "v1/layered_pp/config.py": "6590205055633d37aa8236a804b911b8effe563d6e45969b936e1906b83bb89d",
     "platforms/interface.py": "a5a26e28171cbe3d6375da929c8abdd9aeb584e610ebab3435fb8c7c2151ef70",
     "config/vllm.py": "b1baa218733153aff8d30dec75cd09101238773e2eed90dd85f234f082e9b66a",
     "distributed/device_communicators/shm_broadcast.py": (
@@ -29,11 +29,11 @@ _EXPECTED = {
     "v1/core/kv_cache_utils.py": "3a34d79b0690f7186ff2227249dd0f536e4372be081cb9dacd5ba9bd050b5ca0",
     "v1/core/sched/async_scheduler.py": "6f20da13862bb0ddb071ad8e661c9d63cc88ced2434ea0cdbdd4a9f224d05b25",
     "v1/core/sched/output.py": "be33c93e10b0774f8f30e893cee897f590beae6e959e62f76ff93f904b05e1ff",
-    "v1/core/sched/scheduler.py": "95e79804ccaa7cfa1ae97411c353d9c83b888b449d9f9c2d1b89dd7d973ecdf2",
+    "v1/core/sched/scheduler.py": "6205fdce1e027d8cb6c20e85dcfc7a0638bfa1bce05862a0964fae6607894d9d",
     "v1/engine/core.py": "0ac25b6a61191d95be39e09ea2152e15c6af80bd786d217a2248c9bd5ed70e00",
     "v1/engine/input_processor.py": "85a470fa449fe68e5a3b1b4ce9a8837171f3120e24e6da279c0a90a550316ecf",
     "v1/executor/multiproc_executor.py": "714e4b797d1899f55b090f367dbb1543917fea04810562c9f89ce03cb8a6b0a7",
-    "v1/worker/gpu/model_runner.py": "84a2b68a02a7d1b25738f1352908ea68507f3cc5a63c2fdb6b3715489207e298",
+    "v1/worker/gpu/model_runner.py": "1899c4164984a61b6dc1456e7dd86a998e87cd3db1807548c02d06af9ee27518",
     "v1/worker/gpu/pp_utils.py": "77b608b6f85a79dee6433bdcace1d66c917412837bfc47024e528caa62e42c78",
     "v1/worker/gpu/spec_decode/dspark/utils.py": "6c7ad351846d909dabaaf0fc1e2069896e3c3ab03b56a73e5cdcd07c4bcecf1f",
     "distributed/pp_transport/__init__.py": "4238972a46679ce0171c1666343ab513a2003d04228f488dfc0fc824717651be",
@@ -75,6 +75,7 @@ if supports_layered_pp():
     from vllm.v1.layered_pp.config import StageSpec as StageSpec
     from vllm.v1.layered_pp.config import get_sawtooth_plan as get_sawtooth_plan
     from vllm.v1.layered_pp.config import is_sawtooth_enabled as is_sawtooth_enabled
+    from vllm.v1.layered_pp.input_plan import get_cpu_input_plan as get_cpu_input_plan
     from vllm.v1.layered_pp.protocol import SawtoothRoundSubmitted as SawtoothRoundSubmitted
 else:
     from typing import Any
@@ -91,4 +92,9 @@ else:
 
     def get_sawtooth_plan(vllm_config, *args, **kwargs):
         is_sawtooth_enabled(vllm_config)
+        return None
+
+    def get_cpu_input_plan(output, decode_query_len=1):
+        if getattr(output, "sawtooth_cpu_input_plan", None) is not None:
+            raise RuntimeError("Unexpected virtual-stage input plan in native PP")
         return None
